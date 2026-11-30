@@ -1,0 +1,2049 @@
+(() => {
+  'use strict';
+
+  const SPEEDS = [1, 1.25, 1.5, 1.75, 2];
+
+  const state = {
+    route: { name: 'library', courseId: null, lessonId: null },
+    library: null,
+    filterStatus: 'all',
+    librarySearch: '',
+    isScanning: false,
+
+    course: null,
+    activeLessonId: null,
+    notes: [],
+    activeTab: 'notes',
+    syllabusSearch: '',
+    expandedModules: new Set(),
+    drawerOpen: false,
+
+    speed: loadNumber('sabia_speed', 1),
+    autoplay: loadBool('sabia_autoplay', true),
+    volume: loadNumber('sabia_volume', 1),
+    muted: loadBool('sabia_muted', false),
+
+    noteTimestamp: 0,
+    noteTimestampLocked: false,
+    editingNoteId: null,
+    lastSavedAtMs: 0,
+    lastSavedPos: -1,
+    activeLessonMeta: null,
+    controlsHideTimer: null,
+    subtitlesEnabled: true,
+  };
+
+  function loadNumber(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null) return fallback;
+      const num = Number(raw);
+      return Number.isFinite(num) ? num : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function loadBool(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null) return fallback;
+      return raw === 'true';
+    } catch {
+      return fallback;
+    }
+  }
+
+  function savePref(key, value) {
+    try {
+      localStorage.setItem(key, String(value));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatTime(secs) {
+    const total = Math.max(0, Math.floor(Number(secs) || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function formatRelativeDate(iso) {
+    if (!iso) return '';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '';
+    const diffMin = Math.floor((Date.now() - date.getTime()) / 60000);
+    if (diffMin < 1) return 'agora mesmo';
+    if (diffMin < 60) return `há ${diffMin} min`;
+    const diffHours = Math.floor(diffMin / 60);
+    if (diffHours < 24) return `há ${diffHours}h`;
+    const diffDays = Math.floor(diffHours / 24);
+    if (diffDays === 1) return 'ontem';
+    if (diffDays < 30) return `há ${diffDays} dias`;
+    return date.toLocaleDateString('pt-BR');
+  }
+
+  function renderMarkdownSafe(text) {
+    const escaped = esc(text);
+    const codeBlocks = [];
+    const withPlaceholders = escaped.replace(/```([\s\S]*?)```/g, (_, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<pre><code>${code.trim()}</code></pre>`);
+      return `__CODE_BLOCK_${idx}__`;
+    });
+
+    const formatted = withPlaceholders
+      .split(/\n{2,}/)
+      .map((para) => {
+        if (/^__CODE_BLOCK_\d+__$/.test(para.trim())) {
+          return para.trim();
+        }
+        let html = para
+          .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+          .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+          .replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
+          .replace(/\n/g, '<br />');
+        return `<p>${html}</p>`;
+      })
+      .join('');
+
+    return formatted.replace(/__CODE_BLOCK_(\d+)__/g, (_, i) => codeBlocks[Number(i)] || '');
+  }
+
+  function icon(name, cls = 'icon') {
+    const paths = {
+      search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+      sync: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
+      play: '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/>',
+      pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/>',
+      back: '<path d="M19 12H5"/><path d="m12 19-7-7 7-7"/>',
+      forward: '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>',
+      check: '<polyline points="20 6 9 17 4 12"/>',
+      checkCircle: '<circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/>',
+      folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+      note: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+      file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>',
+      download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+      volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19 5a9 9 0 0 1 0 14"/>',
+      mute: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/>',
+      fullscreen: '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
+      cc: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M10 9.5a2.5 2.5 0 1 0 0 5"/><path d="M17 9.5a2.5 2.5 0 1 0 0 5"/>',
+      list: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+      chevronDown: '<polyline points="6 9 12 15 18 9"/>',
+      chevronUp: '<polyline points="18 15 12 9 6 15"/>',
+      edit: '<path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z"/>',
+      trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+      close: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+      keyboard: '<rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="10" x2="6" y2="10"/><line x1="10" y1="10" x2="10" y2="10"/><line x1="14" y1="10" x2="14" y2="10"/><line x1="18" y1="10" x2="18" y2="10"/><line x1="8" y1="14" x2="16" y2="14"/>',
+      clock: '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/>',
+      skipBack: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
+      skipFwd: '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
+      eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8Z"/><circle cx="12" cy="12" r="3"/>',
+    };
+    return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || ''}</svg>`;
+  }
+
+  function showToast(message, type = 'info') {
+    const root = document.getElementById('toast-root');
+    if (!root) return;
+    const el = document.createElement('div');
+    el.className = `toast ${type === 'success' ? 'is-success' : type === 'error' ? 'is-error' : ''}`;
+    el.textContent = message;
+    root.appendChild(el);
+    setTimeout(() => {
+      el.remove();
+    }, 3200);
+  }
+
+  async function api(path, options = {}) {
+    const opts = { ...options };
+    if (opts.body && typeof opts.body !== 'string') {
+      opts.headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
+      opts.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(`/api${path}`, opts);
+    if (!res.ok) {
+      let msg = `Erro ${res.status}`;
+      try {
+        const data = await res.json();
+        if (data && data.error) msg = data.error;
+      } catch {
+        // ignore parse failure
+      }
+      throw new Error(msg);
+    }
+    return res.json();
+  }
+
+  function parseRoute() {
+    const path = window.location.pathname.replace(/\/+$/, '') || '/';
+    const params = new URLSearchParams(window.location.search);
+    if (path.startsWith('/course/')) {
+      const courseId = decodeURIComponent(path.slice('/course/'.length).split('/')[0]);
+      return {
+        name: 'course',
+        courseId,
+        lessonId: params.get('lesson'),
+        tab: params.get('tab') || null,
+      };
+    }
+    return { name: 'library', courseId: null, lessonId: null, tab: null };
+  }
+
+  async function navigate(url, replace = false) {
+    await flushVideoProgress(true);
+    if (replace) {
+      window.history.replaceState({}, '', url);
+    } else {
+      window.history.pushState({}, '', url);
+    }
+    await handleRouteChange();
+  }
+
+  async function handleRouteChange() {
+    state.route = parseRoute();
+    closeModal();
+    state.drawerOpen = false;
+    state.editingNoteId = null;
+
+    if (state.route.name === 'library') {
+      document.title = 'Sabiá-Lab — Biblioteca de Cursos';
+      await loadLibrary();
+    } else if (state.route.name === 'course') {
+      if (state.route.tab === 'notes' || state.route.tab === 'materials') {
+        state.activeTab = state.route.tab;
+      }
+      await loadCourse(state.route.courseId, state.route.lessonId);
+    }
+  }
+
+  async function loadLibrary() {
+    try {
+      state.library = await api('/library');
+      renderLibrary();
+    } catch (err) {
+      renderFatalError(err.message);
+    }
+  }
+
+  async function triggerRescan() {
+    if (state.isScanning) return;
+    state.isScanning = true;
+    renderLibrary();
+    try {
+      state.library = await api('/rescan', { method: 'POST' });
+      showToast('Biblioteca re-escaneada com sucesso.', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      state.isScanning = false;
+      renderLibrary();
+    }
+  }
+
+  async function loadCourse(courseId, requestedLessonId) {
+    try {
+      const course = await api(`/courses/${encodeURIComponent(courseId)}`);
+      state.course = course;
+      document.title = `${course.title} — Sabiá-Lab`;
+
+      const targetLesson =
+        findLessonById(course, requestedLessonId) ||
+        findLessonById(course, course.active_lesson_id) ||
+        firstLessonInCourse(course);
+
+      state.activeLessonId = targetLesson ? targetLesson.id : null;
+      state.expandedModules.clear();
+      if (targetLesson) {
+        state.expandedModules.add(targetLesson.module_id);
+      } else if (course.modules[0]) {
+        state.expandedModules.add(course.modules[0].id);
+      }
+
+      if (targetLesson && requestedLessonId !== targetLesson.id) {
+        const nextUrl = `/course/${encodeURIComponent(course.id)}?lesson=${encodeURIComponent(targetLesson.id)}`;
+        window.history.replaceState({}, '', nextUrl);
+      }
+
+      await loadNotesForActiveLesson();
+      renderCourseWorkspace();
+    } catch (err) {
+      renderFatalError(err.message);
+    }
+  }
+
+  async function loadNotesForActiveLesson() {
+    if (!state.activeLessonId) {
+      state.notes = [];
+      return;
+    }
+    try {
+      state.notes = await api(`/lessons/${encodeURIComponent(state.activeLessonId)}/notes`);
+    } catch {
+      state.notes = [];
+    }
+  }
+
+  function findLessonById(course, lessonId) {
+    if (!course || !lessonId) return null;
+    for (const mod of course.modules) {
+      for (const lesson of mod.lessons) {
+        if (lesson.id === lessonId) return { ...lesson, module_title: mod.title };
+      }
+    }
+    return null;
+  }
+
+  function firstLessonInCourse(course) {
+    for (const mod of course.modules) {
+      if (mod.lessons.length > 0) {
+        return { ...mod.lessons[0], module_title: mod.title };
+      }
+    }
+    return null;
+  }
+
+  function getActiveLesson() {
+    return findLessonById(state.course, state.activeLessonId);
+  }
+
+  function getActiveLessonPositionIndex() {
+    if (!state.course || !state.activeLessonId) return { index: 1, total: 0 };
+    let idx = 0;
+    for (const mod of state.course.modules) {
+      for (const l of mod.lessons) {
+        idx += 1;
+        if (l.id === state.activeLessonId) {
+          return { index: idx, total: state.course.lesson_count };
+        }
+      }
+    }
+    return { index: 1, total: state.course.lesson_count };
+  }
+
+  function renderFatalError(message) {
+    const app = document.getElementById('app');
+    app.innerHTML = `
+      ${renderHeader({ showBack: true })}
+      <main class="page-container">
+        <div class="empty-state">
+          <h3>Não foi possível carregar os dados</h3>
+          <p>${esc(message)}</p>
+          <button class="btn btn-primary" id="btn-error-home" type="button">Voltar para a biblioteca</button>
+        </div>
+      </main>
+    `;
+    document.getElementById('btn-error-home')?.addEventListener('click', () => navigate('/'));
+  }
+
+  function renderHeader({ showBack = false, course = null } = {}) {
+    const progressMarkup = course
+      ? `
+        <div class="header-progress" id="header-course-progress">
+          <div class="header-progress-meta">
+            <span>Progresso do curso</span>
+            <span class="mono" style="color: var(--primary)">${course.progress_percent}%</span>
+          </div>
+          <div class="progress-track progress-track-thin">
+            <div class="progress-fill ${course.progress_percent === 100 ? 'is-done' : ''}" style="width: ${course.progress_percent}%"></div>
+          </div>
+        </div>
+      `
+      : '';
+
+    const rightControls = course
+      ? `
+        <button class="btn btn-secondary btn-sm mobile-only" id="btn-open-drawer-top" type="button">
+          ${icon('list', 'icon-sm')}
+          <span>Ementa</span>
+        </button>
+        <button class="btn btn-ghost btn-icon" id="btn-shortcuts" title="Atalhos de teclado (?)" type="button" aria-label="Atalhos de teclado">
+          ${icon('keyboard')}
+        </button>
+      `
+      : `
+        <button class="btn btn-secondary btn-sm" id="btn-rescan-top" type="button" ${state.isScanning ? 'disabled' : ''}>
+          ${icon('sync', `icon-sm ${state.isScanning ? 'spin' : ''}`)}
+          <span>${state.isScanning ? 'Escaneando...' : 'Escanear'}</span>
+        </button>
+      `;
+
+    return `
+      <header class="topbar">
+        <div class="topbar-inner">
+          <div class="brand-link">
+            ${showBack ? `
+              <button class="btn btn-secondary btn-sm" id="btn-back-library" type="button">
+                ${icon('back', 'icon-sm')}
+                <span>Cursos</span>
+              </button>
+            ` : ''}
+            <a href="/" class="brand-link" data-nav="/">
+              <img src="/assets/logo.svg" alt="Sabiá-Lab" class="brand-logo" />
+              <div class="brand-text">
+                <div class="brand-row">
+                  <span class="brand-name">Sabiá-Lab</span>
+                  <span class="brand-badge">Local</span>
+                </div>
+                <span class="brand-sub truncate">${course ? esc(course.title) : 'Estudo Pessoal'}</span>
+              </div>
+            </a>
+          </div>
+          ${progressMarkup}
+          <div class="topbar-actions">
+            ${rightControls}
+          </div>
+        </div>
+      </header>
+    `;
+  }
+
+  function renderFooter() {
+    return `
+      <footer class="site-footer">
+        <div class="site-footer-inner">
+          <span><strong style="color: var(--primary)">Sabiá-Lab</strong> • Player e anotações offline-first sobre pastas locais</span>
+          <span class="mono">SQLite WAL • Streaming HTTP Range</span>
+        </div>
+      </footer>
+    `;
+  }
+
+  function renderLibrary() {
+    const lib = state.library;
+    if (!lib) return;
+
+    const app = document.getElementById('app');
+    const query = state.librarySearch.trim().toLowerCase();
+    const filtered = lib.courses.filter((c) => {
+      const matchesStatus = state.filterStatus === 'all' || c.status === state.filterStatus;
+      const matchesSearch =
+        !query ||
+        c.title.toLowerCase().includes(query) ||
+        c.relative_path.toLowerCase().includes(query) ||
+        (c.last_lesson_title && c.last_lesson_title.toLowerCase().includes(query));
+      return matchesStatus && matchesSearch;
+    });
+
+    const cw = lib.continue_watching;
+    const cwPercent =
+      cw && cw.duration_seconds > 0
+        ? Math.min(100, Math.round((cw.position_seconds / cw.duration_seconds) * 100))
+        : cw
+          ? cw.course_progress_percent
+          : 0;
+
+    const heroMarkup = cw
+      ? `
+        <section class="hero-card">
+          <div class="hero-glow"></div>
+          <div class="hero-body">
+            <div class="hero-kicker">
+              <span class="pill pill-amber">
+                <span class="dot dot-amber"></span>
+                Continuar de onde parou
+              </span>
+              <span class="mono" style="font-size: 0.78rem; color: var(--on-surface-variant);">
+                ${esc(formatRelativeDate(cw.updated_at))}
+              </span>
+            </div>
+            <h1 class="hero-title">${esc(cw.lesson_title)}</h1>
+            <p class="hero-subtitle">
+              ${esc(cw.course_title)} • ${esc(cw.module_title)} (Aula ${cw.lesson_index} de ${cw.total_lessons_in_course})
+            </p>
+            <div class="progress-track" style="margin-top: 4px;">
+              <div class="progress-fill" style="width: ${cwPercent}%"></div>
+            </div>
+            <div class="hero-actions">
+              <a href="/course/${encodeURIComponent(cw.course_id)}?lesson=${encodeURIComponent(cw.lesson_id)}"
+                 class="btn btn-primary"
+                 data-nav="/course/${encodeURIComponent(cw.course_id)}?lesson=${encodeURIComponent(cw.lesson_id)}">
+                ${icon('play', 'icon-sm')}
+                <span>Continuar aula (${formatTime(cw.position_seconds)})</span>
+              </a>
+              <a href="/course/${encodeURIComponent(cw.course_id)}?lesson=${encodeURIComponent(cw.lesson_id)}&tab=notes"
+                 class="btn btn-secondary"
+                 data-nav="/course/${encodeURIComponent(cw.course_id)}?lesson=${encodeURIComponent(cw.lesson_id)}&tab=notes">
+                ${icon('note', 'icon-sm')}
+                <span>Anotações rápidas</span>
+              </a>
+            </div>
+          </div>
+          <div class="hero-stats">
+            <div class="hero-metrics">
+              <div class="metric-box">
+                <span class="metric-label">Progresso do curso</span>
+                <span class="metric-value" style="color: var(--primary)">${cw.course_progress_percent}%</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">Posição salva</span>
+                <span class="metric-value">${formatTime(cw.position_seconds)}${cw.duration_seconds > 0 ? ` / ${formatTime(cw.duration_seconds)}` : ''}</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">Cursos indexados</span>
+                <span class="metric-value">${lib.stats.total_courses}</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-label">Aulas concluídas</span>
+                <span class="metric-value" style="color: var(--secondary)">${lib.stats.completed_lessons}/${lib.stats.total_lessons}</span>
+              </div>
+            </div>
+          </div>
+        </section>
+      `
+      : '';
+
+    const coursesMarkup =
+      lib.courses.length === 0
+        ? `
+          <div class="empty-state">
+            <img src="/assets/logo.svg" alt="" width="48" height="48" />
+            <h3>Nenhum curso encontrado ainda</h3>
+            <p>
+              ${lib.courses_dir_exists
+                ? `A pasta <code class="mono">${esc(lib.courses_dir)}</code> ainda não possui vídeos suportados (.mp4, .mkv, .webm, .mov, .m4v).`
+                : `A pasta configurada <code class="mono">${esc(lib.courses_dir)}</code> ainda não existe ou não foi montada.`}
+            </p>
+            <pre class="tree-preview">${esc(lib.courses_dir)}/
+├── 01 - Nome do Curso/
+│   ├── 01 - Módulo Inicial/
+│   │   ├── 01 - Primeira Aula.mp4
+│   │   ├── 01 - Primeira Aula.srt
+│   │   └── 01 - Primeira Aula.pdf
+│   └── Apostila_Geral.pdf</pre>
+            <button class="btn btn-primary" id="btn-empty-rescan" type="button">
+              ${icon('sync', `icon-sm ${state.isScanning ? 'spin' : ''}`)}
+              <span>Escanear pasta agora</span>
+            </button>
+          </div>
+        `
+        : filtered.length === 0
+          ? `
+            <div class="empty-state">
+              <h3>Nenhum curso corresponde ao filtro atual</h3>
+              <p>Tente limpar a busca ou selecionar outra categoria de progresso.</p>
+              <button class="btn btn-secondary" id="btn-clear-filters" type="button">Mostrar todos os cursos</button>
+            </div>
+          `
+          : `
+            <div class="courses-grid">
+              ${filtered.map(renderCourseCard).join('')}
+            </div>
+          `;
+
+    app.innerHTML = `
+      ${renderHeader()}
+      <main class="page-container">
+        ${heroMarkup}
+
+        <section class="toolbar" aria-label="Busca e filtros da biblioteca">
+          <div class="search-box">
+            <span class="search-icon">${icon('search')}</span>
+            <input
+              id="library-search-input"
+              class="search-input"
+              type="search"
+              value="${esc(state.librarySearch)}"
+              placeholder="Buscar cursos, pastas ou última aula assistida..."
+              autocomplete="off"
+            />
+            <span class="kbd-hint">Ctrl+K</span>
+          </div>
+
+          <div class="filter-strip" role="tablist" aria-label="Filtrar por status">
+            ${renderFilterPill('all', 'Todos', lib.stats.total_courses)}
+            ${renderFilterPill('in_progress', 'Em andamento', lib.stats.in_progress_courses)}
+            ${renderFilterPill('completed', 'Concluídos', lib.stats.completed_courses)}
+            ${renderFilterPill('not_started', 'Não iniciados', lib.stats.not_started_courses)}
+          </div>
+
+          <div class="scan-bar">
+            <div class="scan-path truncate">
+              <span style="color: var(--primary); display: inline-flex;">${icon('folder', 'icon-sm')}</span>
+              <span class="truncate" title="${esc(lib.courses_dir)}">${esc(lib.courses_dir)}</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+              <span class="mono">${formatBytes(lib.stats.total_size_bytes)} • ${lib.stats.total_lessons} aulas</span>
+              <span style="color: var(--secondary);">Último scan ${esc(formatRelativeDate(lib.scanned_at) || 'agora')}</span>
+            </div>
+          </div>
+        </section>
+
+        <section style="display: flex; flex-direction: column; gap: 14px;">
+          <div class="section-head">
+            <h2 class="section-title">Sua Biblioteca</h2>
+            <span class="mono" style="font-size: 0.78rem; color: var(--on-surface-variant);">
+              ${filtered.length} ${filtered.length === 1 ? 'curso' : 'cursos'}
+            </span>
+          </div>
+          ${coursesMarkup}
+        </section>
+      </main>
+      ${renderFooter()}
+    `;
+
+    bindLibraryEvents();
+  }
+
+  function renderFilterPill(key, label, count) {
+    const active = state.filterStatus === key ? 'is-active' : '';
+    return `
+      <button type="button" class="filter-pill ${active}" data-filter="${key}">
+        <span>${label}</span>
+        <span class="filter-count">${count}</span>
+      </button>
+    `;
+  }
+
+  function renderCourseCard(course) {
+    const statusPill =
+      course.status === 'completed'
+        ? '<span class="pill pill-emerald"><span class="dot dot-emerald"></span>Concluído</span>'
+        : course.status === 'in_progress'
+          ? '<span class="pill pill-amber"><span class="dot dot-amber"></span>Em andamento</span>'
+          : '<span class="pill pill-neutral">Não iniciado</span>';
+
+    const ctaLabel =
+      course.status === 'completed'
+        ? 'Revisar curso'
+        : course.status === 'in_progress'
+          ? 'Continuar curso'
+          : 'Iniciar curso';
+
+    const targetUrl = course.last_lesson_id
+      ? `/course/${encodeURIComponent(course.id)}?lesson=${encodeURIComponent(course.last_lesson_id)}`
+      : `/course/${encodeURIComponent(course.id)}`;
+
+    return `
+      <article class="course-card">
+        <div class="course-card-top">
+          <div class="course-card-badges">
+            ${statusPill}
+            <span class="mono" style="font-size: 0.74rem; color: var(--outline);">${formatBytes(course.total_size_bytes)}</span>
+          </div>
+          <h3 class="course-card-title">${esc(course.title)}</h3>
+          <div class="course-card-meta">
+            <span>${course.module_count} ${course.module_count === 1 ? 'módulo' : 'módulos'} • ${course.lesson_count} ${course.lesson_count === 1 ? 'aula' : 'aulas'}</span>
+            ${course.last_lesson_title
+              ? `<span class="truncate" style="color: var(--primary);">Última: ${esc(course.last_lesson_title)}</span>`
+              : `<span class="truncate" style="color: var(--outline);">${course.completed_lessons} de ${course.lesson_count} concluídas</span>`
+            }
+          </div>
+        </div>
+
+        <div class="course-card-progress">
+          <div class="course-card-progress-row">
+            <span>Progresso</span>
+            <span class="mono" style="font-weight: 600; color: ${course.status === 'completed' ? 'var(--secondary)' : 'var(--primary)'};">
+              ${course.progress_percent}%
+            </span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill ${course.status === 'completed' ? 'is-done' : ''}" style="width: ${course.progress_percent}%"></div>
+          </div>
+          <a href="${targetUrl}" data-nav="${targetUrl}" class="btn btn-secondary" style="margin-top: 8px; width: 100%;">
+            <span>${ctaLabel}</span>
+            ${icon('forward', 'icon-sm')}
+          </a>
+        </div>
+      </article>
+    `;
+  }
+
+  function bindLibraryEvents() {
+    document.getElementById('btn-rescan-top')?.addEventListener('click', triggerRescan);
+    document.getElementById('btn-empty-rescan')?.addEventListener('click', triggerRescan);
+    document.getElementById('btn-clear-filters')?.addEventListener('click', () => {
+      state.filterStatus = 'all';
+      state.librarySearch = '';
+      renderLibrary();
+    });
+
+    const searchInput = document.getElementById('library-search-input');
+    searchInput?.addEventListener('input', (e) => {
+      const pos = e.target.selectionStart;
+      state.librarySearch = e.target.value;
+      renderLibrary();
+      const refreshed = document.getElementById('library-search-input');
+      if (refreshed) {
+        refreshed.focus();
+        refreshed.setSelectionRange(pos, pos);
+      }
+    });
+
+    document.querySelectorAll('[data-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.filterStatus = btn.getAttribute('data-filter') || 'all';
+        renderLibrary();
+      });
+    });
+
+    bindNavLinks();
+  }
+
+  function bindNavLinks() {
+    document.querySelectorAll('[data-nav]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        const url = el.getAttribute('data-nav');
+        if (url) navigate(url);
+      });
+    });
+  }
+
+  function renderCourseWorkspace() {
+    const course = state.course;
+    const lesson = getActiveLesson();
+    if (!course || !lesson) {
+      renderFatalError('Este curso não possui aulas disponíveis.');
+      return;
+    }
+
+    state.activeLessonMeta = {
+      id: lesson.id,
+      course_id: lesson.course_id,
+      module_id: lesson.module_id,
+    };
+    state.noteTimestamp = lesson.position_seconds || 0;
+    state.noteTimestampLocked = false;
+    state.lastSavedPos = lesson.position_seconds || 0;
+    state.lastSavedAtMs = Date.now();
+
+    const posInfo = getActiveLessonPositionIndex();
+    const app = document.getElementById('app');
+
+    app.innerHTML = `
+      ${renderHeader({ showBack: true, course })}
+      <section class="course-subbar">
+        <div class="course-subbar-inner">
+          <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+            <span class="pill pill-neutral truncate">${esc(lesson.module_title)}</span>
+            <span class="mono" style="font-size: 0.78rem; color: var(--on-surface-variant);">
+              Aula ${posInfo.index} de ${posInfo.total}
+            </span>
+          </div>
+          <div class="mono" id="subbar-completion" style="font-size: 0.78rem; color: var(--secondary);">
+            ${course.completed_lessons}/${course.lesson_count} concluídas (${course.progress_percent}%)
+          </div>
+        </div>
+      </section>
+
+      <main class="workspace-wrap">
+        <div class="workspace-grid">
+          <section class="workspace-main">
+            ${renderPlayerMarkup(lesson)}
+
+            <div class="shortcuts-bar">
+              <div class="shortcuts-list">
+                <span class="shortcut-item"><kbd>Espaço</kbd>Play/Pause</span>
+                <span class="shortcut-item"><kbd>←</kbd><kbd>→</kbd>±5s</span>
+                <span class="shortcut-item"><kbd>J</kbd><kbd>L</kbd>±10s</span>
+                <span class="shortcut-item"><kbd>M</kbd>Mudo</span>
+                <span class="shortcut-item"><kbd>F</kbd>Tela Cheia</span>
+                <span class="shortcut-item"><kbd>N</kbd>Nova Nota</span>
+              </div>
+              <span class="mono" style="color: var(--secondary);">Sincronização ativa</span>
+            </div>
+
+            <div class="lesson-meta-card" id="lesson-meta-card">
+              ${renderLessonMetaInner(lesson, posInfo)}
+            </div>
+
+            <div class="tabs-card">
+              <div class="tabs-bar">
+                <div class="tabs-group" role="tablist">
+                  <button type="button" class="tab-btn ${state.activeTab === 'notes' ? 'is-active' : ''}" id="tab-btn-notes">
+                    ${icon('note', 'icon-sm')}
+                    <span>Anotações</span>
+                    <span class="filter-count" id="notes-count-badge">${state.notes.length}</span>
+                  </button>
+                  <button type="button" class="tab-btn ${state.activeTab === 'materials' ? 'is-active' : ''}" id="tab-btn-materials">
+                    ${icon('file', 'icon-sm')}
+                    <span>Materiais</span>
+                    <span class="filter-count">${lesson.materials.length}</span>
+                  </button>
+                  <button type="button" class="tab-btn mobile-only" id="tab-btn-drawer">
+                    ${icon('list', 'icon-sm')}
+                    <span>Ementa</span>
+                  </button>
+                </div>
+              </div>
+
+              <div id="tab-panel-content"></div>
+            </div>
+          </section>
+
+          <aside class="desktop-sidebar" id="desktop-syllabus-container"></aside>
+        </div>
+      </main>
+      <div id="drawer-root"></div>
+      ${renderFooter()}
+    `;
+
+    setupVideoPlayer(lesson);
+    renderTabPanel();
+    renderSyllabusSidebar();
+    bindCourseStaticEvents();
+    bindNavLinks();
+  }
+
+  function renderPlayerMarkup(lesson) {
+    const tracks = lesson.subtitles
+      .map(
+        (sub) =>
+          `<track kind="subtitles" src="${esc(sub.url)}" srclang="${esc(sub.lang)}" label="${esc(sub.label)}" ${sub.default ? 'default' : ''} />`
+      )
+      .join('');
+
+    const hasSubs = lesson.subtitles.length > 0;
+    const speedPills = SPEEDS.map(
+      (s) =>
+        `<button type="button" class="speed-pill ${s === state.speed ? 'is-active' : ''}" data-speed="${s}">${s}x</button>`
+    ).join('');
+
+    const initialPct =
+      lesson.duration_seconds > 0
+        ? Math.min(100, (lesson.position_seconds / lesson.duration_seconds) * 100)
+        : 0;
+
+    return `
+      <div class="player-shell is-paused show-controls" id="player-shell">
+        <video
+          id="lesson-video"
+          class="player-video"
+          src="${esc(lesson.stream_url)}"
+          preload="metadata"
+          playsinline
+          crossorigin="anonymous"
+        >
+          ${tracks}
+        </video>
+
+        <div class="player-top-hud">
+          <div class="player-badge">
+            <span class="dot dot-amber"></span>
+            <span class="truncate">${esc(lesson.title)}</span>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px;">
+            <button type="button" class="speed-cycle-mobile" id="btn-speed-mobile">${state.speed}x</button>
+          </div>
+        </div>
+
+        <button type="button" class="player-center-btn" id="btn-play-center" aria-label="Reproduzir ou pausar">
+          ${icon('play', 'icon-lg')}
+        </button>
+
+        <div class="player-controls" id="player-controls">
+          <div class="scrubber-wrap" id="scrubber-wrap" role="slider" aria-label="Linha do tempo do vídeo" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(initialPct)}">
+            <div class="scrubber-rail">
+              <div class="scrubber-buffer" id="scrubber-buffer" style="width: 0%;"></div>
+              <div class="scrubber-fill" id="scrubber-fill" style="width: ${initialPct}%;"></div>
+              <div id="scrubber-markers"></div>
+              <div class="scrubber-knob" id="scrubber-knob" style="left: ${initialPct}%;"></div>
+            </div>
+          </div>
+
+          <div class="controls-row">
+            <div class="controls-group">
+              <button type="button" class="ctrl-btn" id="btn-play-toggle" title="Play/Pause (Espaço)" aria-label="Reproduzir ou pausar">
+                ${icon('play')}
+              </button>
+              <button type="button" class="ctrl-btn" id="btn-seek-back" title="Voltar 10s (J)" aria-label="Voltar 10 segundos">
+                ${icon('skipBack', 'icon-sm')}
+                <span class="mono" style="font-size: 0.7rem;">10s</span>
+              </button>
+              <button type="button" class="ctrl-btn" id="btn-seek-fwd" title="Avançar 10s (L)" aria-label="Avançar 10 segundos">
+                <span class="mono" style="font-size: 0.7rem;">10s</span>
+                ${icon('skipFwd', 'icon-sm')}
+              </button>
+              <div class="time-readout">
+                <span id="time-current" style="color: var(--primary)">${formatTime(lesson.position_seconds)}</span>
+                <span style="color: var(--outline);"> / </span>
+                <span id="time-duration" style="color: var(--on-surface-variant)">${formatTime(lesson.duration_seconds)}</span>
+              </div>
+              <div class="volume-wrap">
+                <button type="button" class="ctrl-btn" id="btn-mute-toggle" title="Mudo (M)" aria-label="Silenciar áudio">
+                  ${icon(state.muted || state.volume === 0 ? 'mute' : 'volume')}
+                </button>
+                <input
+                  type="range"
+                  id="volume-slider"
+                  class="volume-slider"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  value="${state.muted ? 0 : state.volume}"
+                  aria-label="Volume"
+                />
+              </div>
+            </div>
+
+            <div class="controls-group">
+              <div class="speed-pills" role="group" aria-label="Velocidade de reprodução">
+                ${speedPills}
+              </div>
+              ${hasSubs ? `
+                <button type="button" class="ctrl-btn ${state.subtitlesEnabled ? 'is-active' : ''}" id="btn-cc-toggle" title="Alternar legendas" aria-label="Alternar legendas">
+                  ${icon('cc')}
+                  <span class="mono" style="font-size: 0.72rem;">${esc(lesson.subtitles[0].label)}</span>
+                </button>
+              ` : ''}
+              <button type="button" class="ctrl-btn" id="btn-fullscreen" title="Tela cheia (F)" aria-label="Tela cheia">
+                ${icon('fullscreen')}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderLessonMetaInner(lesson, posInfo) {
+    const completeBtnClass = lesson.completed ? 'btn btn-completed btn-sm' : 'btn btn-secondary btn-sm';
+    const completeLabel = lesson.completed ? 'Concluída' : 'Marcar concluída';
+    const primaryCtaLabel = lesson.next_lesson_id
+      ? 'Concluir aula e ir para a próxima'
+      : 'Concluir última aula do curso';
+
+    return `
+      <div class="lesson-meta-top">
+        <div class="lesson-kicker">
+          <span>${esc(lesson.module_title)}</span>
+          <span>•</span>
+          <span class="mono" style="color: var(--primary);">Aula ${posInfo.index} de ${posInfo.total}</span>
+          ${lesson.completed ? '<span class="pill pill-emerald">Concluída</span>' : ''}
+        </div>
+        <h1 class="lesson-title">${esc(lesson.title)}</h1>
+        <div style="display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.78rem; color: var(--on-surface-variant);">
+          <span class="pill pill-neutral mono">${esc(lesson.filename)}</span>
+          <span class="pill pill-neutral mono">${formatBytes(lesson.size_bytes)}</span>
+          ${lesson.subtitles.length > 0 ? `<span class="pill pill-neutral">${lesson.subtitles.length} legenda(s)</span>` : ''}
+        </div>
+      </div>
+
+      <div class="lesson-actions-row">
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-prev-lesson" ${!lesson.prev_lesson_id ? 'disabled style="opacity:0.45;cursor:not-allowed;"' : ''}>
+          ${icon('back', 'icon-sm')}
+          <span>Anterior</span>
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-next-lesson" ${!lesson.next_lesson_id ? 'disabled style="opacity:0.45;cursor:not-allowed;"' : ''}>
+          <span>Próxima</span>
+          ${icon('forward', 'icon-sm')}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-autoplay-toggle">
+          <span>Autoplay: ${state.autoplay ? 'Ligado' : 'Desligado'}</span>
+        </button>
+        <button type="button" class="${completeBtnClass}" id="btn-toggle-complete">
+          ${icon('checkCircle', 'icon-sm')}
+          <span>${completeLabel}</span>
+        </button>
+        <button type="button" class="btn btn-primary" id="btn-complete-and-next">
+          ${icon('check', 'icon-sm')}
+          <span>${primaryCtaLabel}</span>
+          ${lesson.next_lesson_id ? icon('forward', 'icon-sm') : ''}
+        </button>
+      </div>
+    `;
+  }
+
+  function setupVideoPlayer(lesson) {
+    const shell = document.getElementById('player-shell');
+    const video = document.getElementById('lesson-video');
+    if (!shell || !video) return;
+
+    video.playbackRate = state.speed;
+    video.volume = state.volume;
+    video.muted = state.muted;
+
+    const syncTracksVisibility = () => {
+      const tracks = video.textTracks;
+      if (!tracks) return;
+      for (let i = 0; i < tracks.length; i += 1) {
+        tracks[i].mode = state.subtitlesEnabled && i === 0 ? 'showing' : 'hidden';
+      }
+    };
+
+    video.addEventListener('loadedmetadata', () => {
+      syncTracksVisibility();
+      const dur = Number(video.duration) || 0;
+      const durEl = document.getElementById('time-duration');
+      if (durEl && dur > 0) durEl.textContent = formatTime(dur);
+
+      const savedPos = Number(lesson.position_seconds) || 0;
+      if (savedPos > 2 && (dur === 0 || savedPos < dur - 3)) {
+        video.currentTime = savedPos;
+      }
+      updatePlayerTimeUI();
+      renderScrubberNoteMarkers();
+    });
+
+    const bumpControlsVisibility = () => {
+      shell.classList.add('show-controls');
+      clearTimeout(state.controlsHideTimer);
+      if (!video.paused) {
+        state.controlsHideTimer = setTimeout(() => {
+          shell.classList.remove('show-controls');
+        }, 2600);
+      }
+    };
+
+    const togglePlay = () => {
+      if (video.paused) {
+        video.play().catch(() => undefined);
+      } else {
+        video.pause();
+      }
+    };
+
+    video.addEventListener('click', togglePlay);
+    shell.addEventListener('mousemove', bumpControlsVisibility);
+    shell.addEventListener('touchstart', bumpControlsVisibility, { passive: true });
+    document.getElementById('btn-play-center')?.addEventListener('click', togglePlay);
+    document.getElementById('btn-play-toggle')?.addEventListener('click', togglePlay);
+
+    document.getElementById('btn-seek-back')?.addEventListener('click', () => {
+      video.currentTime = Math.max(0, video.currentTime - 10);
+      bumpControlsVisibility();
+    });
+    document.getElementById('btn-seek-fwd')?.addEventListener('click', () => {
+      const max = Number.isFinite(video.duration) ? video.duration : video.currentTime + 10;
+      video.currentTime = Math.min(max, video.currentTime + 10);
+      bumpControlsVisibility();
+    });
+
+    video.addEventListener('play', () => {
+      shell.classList.add('is-playing');
+      shell.classList.remove('is-paused');
+      const btn = document.getElementById('btn-play-toggle');
+      const center = document.getElementById('btn-play-center');
+      if (btn) btn.innerHTML = icon('pause');
+      if (center) center.innerHTML = icon('pause', 'icon-lg');
+      bumpControlsVisibility();
+    });
+
+    video.addEventListener('pause', () => {
+      shell.classList.remove('is-playing');
+      shell.classList.add('is-paused');
+      shell.classList.add('show-controls');
+      const btn = document.getElementById('btn-play-toggle');
+      const center = document.getElementById('btn-play-center');
+      if (btn) btn.innerHTML = icon('play');
+      if (center) center.innerHTML = icon('play', 'icon-lg');
+      flushVideoProgress(false);
+    });
+
+    video.addEventListener('seeked', () => {
+      updatePlayerTimeUI();
+      flushVideoProgress(false);
+    });
+
+    video.addEventListener('progress', updateBufferedUI);
+
+    video.addEventListener('timeupdate', () => {
+      updatePlayerTimeUI();
+      if (!state.noteTimestampLocked) {
+        const textarea = document.getElementById('new-note-content');
+        if (!textarea || textarea.value.trim() === '') {
+          state.noteTimestamp = video.currentTime || 0;
+          const label = document.getElementById('composer-time-badge');
+          if (label) label.textContent = formatTime(state.noteTimestamp);
+        }
+      }
+      highlightCurrentNotes(video.currentTime || 0);
+      if (Date.now() - state.lastSavedAtMs >= 5000) {
+        flushVideoProgress(false);
+      }
+    });
+
+    video.addEventListener('ended', async () => {
+      await handleCompleteLesson(state.autoplay && Boolean(lesson.next_lesson_id));
+    });
+
+    // Scrubber drag/click
+    const scrubber = document.getElementById('scrubber-wrap');
+    if (scrubber) {
+      let dragging = false;
+      const seekFromEvent = (clientX) => {
+        const rect = scrubber.getBoundingClientRect();
+        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+        if (Number.isFinite(video.duration) && video.duration > 0) {
+          video.currentTime = ratio * video.duration;
+          updatePlayerTimeUI();
+        }
+      };
+
+      scrubber.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('.note-marker')) return;
+        dragging = true;
+        scrubber.setPointerCapture(e.pointerId);
+        seekFromEvent(e.clientX);
+      });
+      scrubber.addEventListener('pointermove', (e) => {
+        if (dragging) seekFromEvent(e.clientX);
+      });
+      scrubber.addEventListener('pointerup', () => {
+        dragging = false;
+      });
+    }
+
+    // Volume
+    const volSlider = document.getElementById('volume-slider');
+    const muteBtn = document.getElementById('btn-mute-toggle');
+    const refreshVolumeUI = () => {
+      if (muteBtn) muteBtn.innerHTML = icon(video.muted || video.volume === 0 ? 'mute' : 'volume');
+      if (volSlider) volSlider.value = video.muted ? '0' : String(video.volume);
+    };
+    muteBtn?.addEventListener('click', () => {
+      video.muted = !video.muted;
+      state.muted = video.muted;
+      savePref('sabia_muted', state.muted);
+      refreshVolumeUI();
+    });
+    volSlider?.addEventListener('input', (e) => {
+      const val = Number(e.target.value);
+      video.volume = val;
+      video.muted = val === 0;
+      state.volume = val;
+      state.muted = video.muted;
+      savePref('sabia_volume', val);
+      savePref('sabia_muted', state.muted);
+      refreshVolumeUI();
+    });
+
+    // Speed
+    const setSpeed = (nextSpeed) => {
+      state.speed = nextSpeed;
+      video.playbackRate = nextSpeed;
+      savePref('sabia_speed', nextSpeed);
+      document.querySelectorAll('.speed-pill').forEach((btn) => {
+        btn.classList.toggle('is-active', Number(btn.getAttribute('data-speed')) === nextSpeed);
+      });
+      const mob = document.getElementById('btn-speed-mobile');
+      if (mob) mob.textContent = `${nextSpeed}x`;
+    };
+    document.querySelectorAll('.speed-pill').forEach((btn) => {
+      btn.addEventListener('click', () => setSpeed(Number(btn.getAttribute('data-speed'))));
+    });
+    document.getElementById('btn-speed-mobile')?.addEventListener('click', () => {
+      const idx = SPEEDS.indexOf(state.speed);
+      setSpeed(SPEEDS[(idx + 1) % SPEEDS.length]);
+    });
+
+    // CC toggle
+    document.getElementById('btn-cc-toggle')?.addEventListener('click', (e) => {
+      state.subtitlesEnabled = !state.subtitlesEnabled;
+      syncTracksVisibility();
+      e.currentTarget.classList.toggle('is-active', state.subtitlesEnabled);
+    });
+
+    // Fullscreen
+    document.getElementById('btn-fullscreen')?.addEventListener('click', () => {
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => undefined);
+      } else {
+        shell.requestFullscreen?.().catch(() => undefined);
+      }
+    });
+
+    renderScrubberNoteMarkers();
+  }
+
+  function updateBufferedUI() {
+    const video = document.getElementById('lesson-video');
+    const bar = document.getElementById('scrubber-buffer');
+    if (!video || !bar || !Number.isFinite(video.duration) || video.duration <= 0) return;
+    if (video.buffered.length > 0) {
+      const end = video.buffered.end(video.buffered.length - 1);
+      bar.style.width = `${Math.min(100, (end / video.duration) * 100)}%`;
+    }
+  }
+
+  function updatePlayerTimeUI() {
+    const video = document.getElementById('lesson-video');
+    if (!video) return;
+    const current = Number(video.currentTime) || 0;
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    const pct = duration > 0 ? Math.min(100, (current / duration) * 100) : 0;
+
+    const curEl = document.getElementById('time-current');
+    if (curEl) curEl.textContent = formatTime(current);
+    const fill = document.getElementById('scrubber-fill');
+    if (fill) fill.style.width = `${pct}%`;
+    const knob = document.getElementById('scrubber-knob');
+    if (knob) knob.style.left = `${pct}%`;
+    const wrap = document.getElementById('scrubber-wrap');
+    if (wrap) wrap.setAttribute('aria-valuenow', String(Math.round(pct)));
+  }
+
+  function renderScrubberNoteMarkers() {
+    const container = document.getElementById('scrubber-markers');
+    const video = document.getElementById('lesson-video');
+    if (!container || !video) return;
+    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    if (dur === 0) {
+      container.innerHTML = '';
+      return;
+    }
+
+    container.innerHTML = state.notes
+      .map((note) => {
+        const pct = Math.min(99.5, Math.max(0.5, (note.timestamp_seconds / dur) * 100));
+        return `<button type="button" class="note-marker" style="left: ${pct}%;" data-seek="${note.timestamp_seconds}" title="[${formatTime(note.timestamp_seconds)}] ${esc(note.content.slice(0, 60))}"></button>`;
+      })
+      .join('');
+
+    container.querySelectorAll('[data-seek]').forEach((marker) => {
+      marker.addEventListener('click', (e) => {
+        e.stopPropagation();
+        seekVideoAndPlay(Number(marker.getAttribute('data-seek')));
+      });
+    });
+  }
+
+  function seekVideoAndPlay(seconds) {
+    const video = document.getElementById('lesson-video');
+    if (!video) return;
+    video.currentTime = Math.max(0, Number(seconds) || 0);
+    video.play().catch(() => undefined);
+  }
+
+  async function flushVideoProgress(useKeepalive = false) {
+    const video = document.getElementById('lesson-video');
+    const meta = state.activeLessonMeta;
+    if (!video || !meta) return;
+
+    const pos = Math.max(0, Number(video.currentTime) || 0);
+    const dur = Number.isFinite(video.duration) ? video.duration : 0;
+    if (Math.abs(pos - state.lastSavedPos) < 0.5 && !useKeepalive) return;
+
+    state.lastSavedAtMs = Date.now();
+    state.lastSavedPos = pos;
+
+    const payload = JSON.stringify({
+      lesson_id: meta.id,
+      position_seconds: pos,
+      duration_seconds: dur,
+    });
+
+    try {
+      const res = await fetch('/api/progress', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        keepalive: useKeepalive,
+      });
+      if (res.ok && !useKeepalive) {
+        const data = await res.json();
+        syncLocalCourseSummary(meta.id, data.progress, data.course_summary);
+      }
+    } catch {
+      // ignore transient network errors on background sync
+    }
+  }
+
+  function syncLocalCourseSummary(lessonId, progressRow, courseSummary) {
+    if (!state.course) return;
+    state.course.completed_lessons = courseSummary.completed_lessons;
+    state.course.progress_percent = courseSummary.progress_percent;
+    for (const mod of state.course.modules) {
+      let modDone = 0;
+      for (const l of mod.lessons) {
+        if (l.id === lessonId) {
+          l.completed = progressRow.completed;
+          l.position_seconds = progressRow.position_seconds;
+          l.duration_seconds = progressRow.duration_seconds;
+        }
+        if (l.completed) modDone += 1;
+      }
+      mod.completed_lessons = modDone;
+      mod.progress_percent = mod.lesson_count ? Math.round((modDone * 100) / mod.lesson_count) : 0;
+    }
+
+    const headerProg = document.getElementById('header-course-progress');
+    if (headerProg) {
+      headerProg.querySelector('.mono').textContent = `${courseSummary.progress_percent}%`;
+      const fill = headerProg.querySelector('.progress-fill');
+      fill.style.width = `${courseSummary.progress_percent}%`;
+      fill.classList.toggle('is-done', courseSummary.progress_percent === 100);
+    }
+
+    const sub = document.getElementById('subbar-completion');
+    if (sub) {
+      sub.textContent = `${courseSummary.completed_lessons}/${courseSummary.lesson_count} concluídas (${courseSummary.progress_percent}%)`;
+    }
+  }
+
+  async function handleCompleteLesson(goToNext) {
+    const lesson = getActiveLesson();
+    const video = document.getElementById('lesson-video');
+    if (!lesson) return;
+
+    const targetCompleted = goToNext ? true : !lesson.completed;
+    try {
+      const resp = await api('/progress/complete', {
+        method: 'POST',
+        body: {
+          lesson_id: lesson.id,
+          completed: targetCompleted,
+          position_seconds: video ? Number(video.currentTime) || 0 : lesson.position_seconds,
+          duration_seconds:
+            video && Number.isFinite(video.duration) ? video.duration : lesson.duration_seconds,
+        },
+      });
+
+      syncLocalCourseSummary(lesson.id, resp.progress, resp.course_summary);
+
+      if (goToNext && resp.next_lesson_id) {
+        showToast('Aula concluída! Avançando para a próxima.', 'success');
+        await switchLesson(resp.next_lesson_id);
+        return;
+      }
+
+      if (goToNext && !resp.next_lesson_id) {
+        showToast('Parabéns! Você concluiu todas as aulas deste curso.', 'success');
+      } else {
+        showToast(
+          targetCompleted ? 'Aula marcada como concluída.' : 'Aula marcada como pendente.',
+          'success'
+        );
+      }
+
+      const metaCard = document.getElementById('lesson-meta-card');
+      const updated = getActiveLesson();
+      if (metaCard && updated) {
+        metaCard.innerHTML = renderLessonMetaInner(updated, getActiveLessonPositionIndex());
+        bindLessonMetaButtons();
+      }
+      renderSyllabusSidebar();
+      if (state.drawerOpen) renderMobileDrawer();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function switchLesson(lessonId) {
+    if (!state.course || !lessonId) return;
+    await flushVideoProgress(false);
+    const nextUrl = `/course/${encodeURIComponent(state.course.id)}?lesson=${encodeURIComponent(lessonId)}`;
+    window.history.pushState({}, '', nextUrl);
+    state.route = parseRoute();
+    state.activeLessonId = lessonId;
+    const lesson = getActiveLesson();
+    if (lesson) state.expandedModules.add(lesson.module_id);
+    state.editingNoteId = null;
+    await loadNotesForActiveLesson();
+    renderCourseWorkspace();
+  }
+
+  function renderTabPanel() {
+    const panel = document.getElementById('tab-panel-content');
+    const lesson = getActiveLesson();
+    if (!panel || !lesson) return;
+
+    document.getElementById('tab-btn-notes')?.classList.toggle('is-active', state.activeTab === 'notes');
+    document
+      .getElementById('tab-btn-materials')
+      ?.classList.toggle('is-active', state.activeTab === 'materials');
+
+    const countBadge = document.getElementById('notes-count-badge');
+    if (countBadge) countBadge.textContent = String(state.notes.length);
+
+    if (state.activeTab === 'notes') {
+      panel.innerHTML = renderNotesTabMarkup();
+      bindNotesEvents();
+    } else {
+      panel.innerHTML = renderMaterialsTabMarkup(lesson);
+      bindMaterialsEvents();
+    }
+  }
+
+  function renderNotesTabMarkup() {
+    const notesListHtml =
+      state.notes.length === 0
+        ? `
+          <div style="padding: 20px; text-align: center; color: var(--on-surface-variant); background: var(--surface-low); border-radius: var(--radius-md); border: var(--hairline-soft);">
+            Nenhuma anotação criada nesta aula ainda. Pressione <kbd class="mono" style="background:var(--surface-high);padding:2px 6px;border-radius:4px;">N</kbd> para anotar no minuto atual.
+          </div>
+        `
+        : state.notes
+            .map((note) => {
+              if (state.editingNoteId === note.id) {
+                return `
+                  <article class="note-card is-current" data-note-id="${note.id}">
+                    <div class="note-card-head">
+                      <span class="timestamp-chip">${formatTime(note.timestamp_seconds)}</span>
+                      <span style="font-size: 0.76rem; color: var(--on-surface-variant);">Editando anotação</span>
+                    </div>
+                    <textarea class="note-textarea" id="edit-note-textarea" rows="3">${esc(note.content)}</textarea>
+                    <div style="display: flex; gap: 8px; justify-content: flex-end;">
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-edit">Cancelar</button>
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-save-edit" data-id="${note.id}">Salvar alterações</button>
+                    </div>
+                  </article>
+                `;
+              }
+
+              return `
+                <article class="note-card" data-note-id="${note.id}" data-note-ts="${note.timestamp_seconds}">
+                  <div class="note-card-head">
+                    <button type="button" class="timestamp-chip" data-seek-note="${note.timestamp_seconds}" title="Ir para ${formatTime(note.timestamp_seconds)}">
+                      ${icon('play', 'icon-sm')}
+                      <span>${formatTime(note.timestamp_seconds)}</span>
+                    </button>
+                    <div style="display: flex; align-items: center; gap: 4px;">
+                      <button type="button" class="ctrl-btn" data-edit-note="${note.id}" title="Editar" aria-label="Editar anotação">
+                        ${icon('edit', 'icon-sm')}
+                      </button>
+                      <button type="button" class="ctrl-btn" data-delete-note="${note.id}" title="Excluir" aria-label="Excluir anotação" style="color: var(--error);">
+                        ${icon('trash', 'icon-sm')}
+                      </button>
+                    </div>
+                  </div>
+                  <div class="note-body">${renderMarkdownSafe(note.content)}</div>
+                </article>
+              `;
+            })
+            .join('');
+
+    return `
+      <div style="display: flex; flex-direction: column; gap: 14px;">
+        <form class="note-composer" id="note-composer-form">
+          <div class="note-composer-head">
+            <label for="new-note-content" style="font-weight: 500; color: var(--on-surface);">
+              Nova anotação sincronizada
+            </label>
+            <button type="button" class="timestamp-chip" id="btn-capture-time" title="Capturar tempo atual do player">
+              ${icon('clock', 'icon-sm')}
+              <span id="composer-time-badge">${formatTime(state.noteTimestamp)}</span>
+            </button>
+          </div>
+          <textarea
+            id="new-note-content"
+            class="note-textarea"
+            rows="3"
+            placeholder="Escreva observações, comandos ou trechos em Markdown (**negrito**, \`código\`). Atalho: [N]"
+          ></textarea>
+          <div class="note-composer-foot">
+            <span style="font-size: 0.75rem; color: var(--outline);">Suporta Markdown e blocos de código</span>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              ${state.notes.length > 0 ? `
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-export-notes">
+                  ${icon('download', 'icon-sm')}
+                  <span>Exportar .MD</span>
+                </button>
+              ` : ''}
+              <button type="submit" class="btn btn-primary btn-sm">
+                <span>Salvar anotação</span>
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <div class="notes-list" id="notes-list">
+          ${notesListHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  function bindNotesEvents() {
+    const textarea = document.getElementById('new-note-content');
+    textarea?.addEventListener('focus', () => {
+      const video = document.getElementById('lesson-video');
+      if (video && textarea.value.trim() === '') {
+        state.noteTimestamp = video.currentTime || 0;
+        const badge = document.getElementById('composer-time-badge');
+        if (badge) badge.textContent = formatTime(state.noteTimestamp);
+      }
+      state.noteTimestampLocked = true;
+    });
+
+    document.getElementById('btn-capture-time')?.addEventListener('click', () => {
+      const video = document.getElementById('lesson-video');
+      state.noteTimestamp = video ? video.currentTime || 0 : 0;
+      const badge = document.getElementById('composer-time-badge');
+      if (badge) badge.textContent = formatTime(state.noteTimestamp);
+    });
+
+    document.getElementById('note-composer-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const lesson = getActiveLesson();
+      const input = document.getElementById('new-note-content');
+      if (!lesson || !input) return;
+      const content = input.value.trim();
+      if (!content) {
+        input.focus();
+        return;
+      }
+
+      try {
+        const created = await api(`/lessons/${encodeURIComponent(lesson.id)}/notes`, {
+          method: 'POST',
+          body: {
+            timestamp_seconds: state.noteTimestamp,
+            content,
+          },
+        });
+        state.notes.push(created);
+        state.notes.sort((a, b) => a.timestamp_seconds - b.timestamp_seconds || a.id - b.id);
+        state.noteTimestampLocked = false;
+        lesson.notes_count = state.notes.length;
+        renderTabPanel();
+        renderScrubberNoteMarkers();
+        renderSyllabusSidebar();
+        showToast('Anotação salva.', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+
+    document.getElementById('btn-export-notes')?.addEventListener('click', exportNotesAsMarkdown);
+
+    document.querySelectorAll('[data-seek-note]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        seekVideoAndPlay(Number(btn.getAttribute('data-seek-note')));
+      });
+    });
+
+    document.querySelectorAll('[data-edit-note]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.editingNoteId = Number(btn.getAttribute('data-edit-note'));
+        renderTabPanel();
+        document.getElementById('edit-note-textarea')?.focus();
+      });
+    });
+
+    document.getElementById('btn-cancel-edit')?.addEventListener('click', () => {
+      state.editingNoteId = null;
+      renderTabPanel();
+    });
+
+    document.getElementById('btn-save-edit')?.addEventListener('click', async (e) => {
+      const id = Number(e.currentTarget.getAttribute('data-id'));
+      const editArea = document.getElementById('edit-note-textarea');
+      if (!editArea) return;
+      const content = editArea.value.trim();
+      if (!content) {
+        editArea.focus();
+        return;
+      }
+      try {
+        const updated = await api(`/notes/${id}`, {
+          method: 'PUT',
+          body: { content },
+        });
+        state.notes = state.notes.map((n) => (n.id === id ? updated : n));
+        state.editingNoteId = null;
+        renderTabPanel();
+        renderScrubberNoteMarkers();
+        showToast('Anotação atualizada.', 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+
+    document.querySelectorAll('[data-delete-note]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.getAttribute('data-delete-note'));
+        try {
+          await api(`/notes/${id}`, { method: 'DELETE' });
+          state.notes = state.notes.filter((n) => n.id !== id);
+          const lesson = getActiveLesson();
+          if (lesson) lesson.notes_count = state.notes.length;
+          renderTabPanel();
+          renderScrubberNoteMarkers();
+          renderSyllabusSidebar();
+          showToast('Anotação removida.', 'success');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      });
+    });
+  }
+
+  function highlightCurrentNotes(currentSec) {
+    document.querySelectorAll('.note-card[data-note-ts]').forEach((card) => {
+      const ts = Number(card.getAttribute('data-note-ts'));
+      card.classList.toggle('is-current', Math.abs(currentSec - ts) <= 3.5);
+    });
+  }
+
+  function exportNotesAsMarkdown() {
+    const course = state.course;
+    const lesson = getActiveLesson();
+    if (!course || !lesson || state.notes.length === 0) return;
+
+    const lines = [
+      `# ${course.title}`,
+      `## ${lesson.title}`,
+      '',
+      ...state.notes.map((n) => `### [${formatTime(n.timestamp_seconds)}]\n\n${n.content}\n`),
+    ];
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${lesson.title.replace(/[^a-zA-Z0-9_-]+/g, '_')}_notas.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function renderMaterialsTabMarkup(lesson) {
+    if (lesson.materials.length === 0) {
+      return `
+        <div style="padding: 20px; text-align: center; color: var(--on-surface-variant); background: var(--surface-low); border-radius: var(--radius-md); border: var(--hairline-soft);">
+          Nenhum PDF associado a esta aula ou módulo.
+        </div>
+      `;
+    }
+
+    const scopeLabel = {
+      lesson: 'Aula',
+      module: 'Módulo',
+      course: 'Curso',
+    };
+
+    return `
+      <div class="materials-list">
+        ${lesson.materials
+          .map(
+            (mat) => `
+          <div class="material-item">
+            <div class="material-info">
+              <div class="material-icon-box">${icon('file')}</div>
+              <div style="min-width: 0;">
+                <div class="truncate" style="font-weight: 600;">${esc(mat.filename)}</div>
+                <div style="display: flex; align-items: center; gap: 8px; font-size: 0.76rem; color: var(--on-surface-variant);">
+                  <span class="pill pill-neutral">${scopeLabel[mat.scope] || 'Material'}</span>
+                  <span class="mono">${formatBytes(mat.size_bytes)}</span>
+                </div>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <button type="button" class="btn btn-secondary btn-sm" data-preview-pdf="${esc(mat.view_url)}" data-pdf-title="${esc(mat.filename)}" data-pdf-download="${esc(mat.download_url)}">
+                ${icon('eye', 'icon-sm')}
+                <span>Visualizar PDF</span>
+              </button>
+              <a href="${esc(mat.download_url)}" class="btn btn-primary btn-sm" download="${esc(mat.filename)}" title="Baixar PDF">
+                ${icon('download', 'icon-sm')}
+              </a>
+            </div>
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  function bindMaterialsEvents() {
+    document.querySelectorAll('[data-preview-pdf]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openPdfModal(
+          btn.getAttribute('data-preview-pdf'),
+          btn.getAttribute('data-pdf-title'),
+          btn.getAttribute('data-pdf-download')
+        );
+      });
+    });
+  }
+
+  function buildSyllabusInnerHtml() {
+    const course = state.course;
+    if (!course) return '';
+
+    const q = state.syllabusSearch.trim().toLowerCase();
+    const modulesHtml = course.modules
+      .map((mod) => {
+        const filteredLessons = mod.lessons.filter(
+          (l) => !q || l.title.toLowerCase().includes(q) || mod.title.toLowerCase().includes(q)
+        );
+        if (q && filteredLessons.length === 0) return '';
+
+        const isExpanded = q ? true : state.expandedModules.has(mod.id);
+        const modDone = mod.lesson_count > 0 && mod.completed_lessons === mod.lesson_count;
+
+        return `
+          <div class="module-box">
+            <button type="button" class="module-toggle" data-toggle-module="${esc(mod.id)}" aria-expanded="${isExpanded}">
+              <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+                <span class="lesson-status-badge ${modDone ? 'done' : 'pending'}">
+                  ${modDone ? icon('check', 'icon-sm') : mod.order + 1}
+                </span>
+                <div style="min-width: 0;">
+                  <div class="truncate" style="font-weight: 600; font-size: 0.9rem; color: ${modDone ? 'var(--secondary)' : 'var(--on-surface)'};">
+                    ${esc(mod.title)}
+                  </div>
+                  <div class="mono" style="font-size: 0.74rem; color: var(--on-surface-variant);">
+                    ${mod.completed_lessons}/${mod.lesson_count} aulas • ${mod.progress_percent}%
+                  </div>
+                </div>
+              </div>
+              <span style="color: var(--on-surface-variant); display: inline-flex;">
+                ${icon(isExpanded ? 'chevronUp' : 'chevronDown', 'icon-sm')}
+              </span>
+            </button>
+            ${isExpanded ? `
+              <div class="module-lessons">
+                ${filteredLessons
+                  .map((l) => {
+                    const active = l.id === state.activeLessonId;
+                    const badgeClass = active ? 'active' : l.completed ? 'done' : 'pending';
+                    const badgeInner = active
+                      ? icon('play', 'icon-sm')
+                      : l.completed
+                        ? icon('check', 'icon-sm')
+                        : `${l.order + 1}`;
+                    return `
+                      <button type="button" class="lesson-row ${active ? 'is-active' : ''} ${l.completed ? 'is-done' : ''}" data-select-lesson="${esc(l.id)}">
+                        <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+                          <span class="lesson-status-badge ${badgeClass}">${badgeInner}</span>
+                          <div style="min-width: 0;">
+                            <div class="lesson-row-title truncate" style="font-size: 0.86rem; font-weight: ${active ? '600' : '400'};">
+                              ${esc(l.title)}
+                            </div>
+                            <div class="mono" style="font-size: 0.72rem; color: var(--outline);">
+                              ${formatBytes(l.size_bytes)}${l.notes_count > 0 ? ` • ${l.notes_count} nota(s)` : ''}
+                            </div>
+                          </div>
+                        </div>
+                        ${active ? '<span class="pill pill-amber">Atual</span>' : ''}
+                      </button>
+                    `;
+                  })
+                  .join('')}
+              </div>
+            ` : ''}
+          </div>
+        `;
+      })
+      .join('');
+
+    return `
+      <div class="syllabus-head">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <h2 style="margin: 0; font-family: var(--font-display); font-size: 1.05rem;">Ementa do Curso</h2>
+          <span class="mono" style="font-size: 0.75rem; color: var(--on-surface-variant);">${course.lesson_count} aulas</span>
+        </div>
+        <div class="search-box">
+          <span class="search-icon">${icon('search', 'icon-sm')}</span>
+          <input
+            type="search"
+            class="search-input syllabus-filter-input"
+            style="min-height: 38px; padding-right: 54px; font-size: 0.84rem;"
+            value="${esc(state.syllabusSearch)}"
+            placeholder="Filtrar aulas e módulos..."
+          />
+          <span class="kbd-hint">Ctrl+K</span>
+        </div>
+      </div>
+      <div class="syllabus-modules">
+        ${modulesHtml || '<p style="padding: 12px; color: var(--on-surface-variant);">Nenhuma aula encontrada.</p>'}
+      </div>
+    `;
+  }
+
+  function renderSyllabusSidebar() {
+    const el = document.getElementById('desktop-syllabus-container');
+    if (!el) return;
+    el.innerHTML = `<div class="syllabus-card">${buildSyllabusInnerHtml()}</div>`;
+    bindSyllabusEvents(el);
+  }
+
+  function renderMobileDrawer() {
+    const root = document.getElementById('drawer-root');
+    if (!root) return;
+    if (!state.drawerOpen) {
+      root.innerHTML = '';
+      return;
+    }
+
+    root.innerHTML = `
+      <div class="drawer-backdrop" id="drawer-backdrop">
+        <div class="drawer-sheet" role="dialog" aria-modal="true" aria-label="Ementa do Curso">
+          <div style="padding: 10px 16px 0; display: flex; justify-content: flex-end;">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-close-drawer">
+              ${icon('close', 'icon-sm')}
+              <span>Fechar</span>
+            </button>
+          </div>
+          ${buildSyllabusInnerHtml()}
+        </div>
+      </div>
+    `;
+
+    document.getElementById('btn-close-drawer')?.addEventListener('click', () => {
+      state.drawerOpen = false;
+      renderMobileDrawer();
+    });
+    document.getElementById('drawer-backdrop')?.addEventListener('click', (e) => {
+      if (e.target.id === 'drawer-backdrop') {
+        state.drawerOpen = false;
+        renderMobileDrawer();
+      }
+    });
+    bindSyllabusEvents(root);
+  }
+
+  function bindSyllabusEvents(container) {
+    const input = container.querySelector('.syllabus-filter-input');
+    input?.addEventListener('input', (e) => {
+      const pos = e.target.selectionStart;
+      state.syllabusSearch = e.target.value;
+      renderSyllabusSidebar();
+      if (state.drawerOpen) renderMobileDrawer();
+      const target = container.querySelector('.syllabus-filter-input');
+      if (target) {
+        target.focus();
+        target.setSelectionRange(pos, pos);
+      }
+    });
+
+    container.querySelectorAll('[data-toggle-module]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const modId = btn.getAttribute('data-toggle-module');
+        if (state.expandedModules.has(modId)) {
+          state.expandedModules.delete(modId);
+        } else {
+          state.expandedModules.add(modId);
+        }
+        renderSyllabusSidebar();
+        if (state.drawerOpen) renderMobileDrawer();
+      });
+    });
+
+    container.querySelectorAll('[data-select-lesson]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const lessonId = btn.getAttribute('data-select-lesson');
+        state.drawerOpen = false;
+        renderMobileDrawer();
+        if (lessonId && lessonId !== state.activeLessonId) {
+          await switchLesson(lessonId);
+        }
+      });
+    });
+  }
+
+  function bindCourseStaticEvents() {
+    document.getElementById('btn-back-library')?.addEventListener('click', () => navigate('/'));
+    document.getElementById('btn-shortcuts')?.addEventListener('click', openShortcutsModal);
+
+    const openDrawer = () => {
+      state.drawerOpen = true;
+      renderMobileDrawer();
+    };
+    document.getElementById('btn-open-drawer-top')?.addEventListener('click', openDrawer);
+    document.getElementById('tab-btn-drawer')?.addEventListener('click', openDrawer);
+
+    document.getElementById('tab-btn-notes')?.addEventListener('click', () => {
+      state.activeTab = 'notes';
+      renderTabPanel();
+    });
+    document.getElementById('tab-btn-materials')?.addEventListener('click', () => {
+      state.activeTab = 'materials';
+      renderTabPanel();
+    });
+
+    bindLessonMetaButtons();
+  }
+
+  function bindLessonMetaButtons() {
+    const lesson = getActiveLesson();
+    if (!lesson) return;
+
+    document.getElementById('btn-prev-lesson')?.addEventListener('click', () => {
+      if (lesson.prev_lesson_id) switchLesson(lesson.prev_lesson_id);
+    });
+    document.getElementById('btn-next-lesson')?.addEventListener('click', () => {
+      if (lesson.next_lesson_id) switchLesson(lesson.next_lesson_id);
+    });
+    document.getElementById('btn-autoplay-toggle')?.addEventListener('click', (e) => {
+      state.autoplay = !state.autoplay;
+      savePref('sabia_autoplay', state.autoplay);
+      e.currentTarget.innerHTML = `<span>Autoplay: ${state.autoplay ? 'Ligado' : 'Desligado'}</span>`;
+    });
+    document.getElementById('btn-toggle-complete')?.addEventListener('click', () => {
+      handleCompleteLesson(false);
+    });
+    document.getElementById('btn-complete-and-next')?.addEventListener('click', () => {
+      handleCompleteLesson(true);
+    });
+  }
+
+  function openPdfModal(viewUrl, title, downloadUrl) {
+    const root = document.getElementById('modal-root');
+    if (!root) return;
+    root.innerHTML = `
+      <div class="modal-backdrop" id="active-modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+          <div class="modal-head">
+            <strong class="truncate">${esc(title)}</strong>
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <a href="${esc(viewUrl)}" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">Abrir em nova aba</a>
+              <a href="${esc(downloadUrl)}" class="btn btn-primary btn-sm" download="${esc(title)}">Baixar</a>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-close">${icon('close', 'icon-sm')}</button>
+            </div>
+          </div>
+          <div class="modal-body" style="padding: 10px;">
+            <iframe class="pdf-frame" src="${esc(viewUrl)}" title="${esc(title)}"></iframe>
+          </div>
+        </div>
+      </div>
+    `;
+    bindModalClose();
+  }
+
+  function openShortcutsModal() {
+    const root = document.getElementById('modal-root');
+    if (!root) return;
+    const rows = [
+      ['Espaço', 'Reproduzir ou pausar vídeo'],
+      ['← / →', 'Voltar ou avançar 5 segundos'],
+      ['J / L', 'Voltar ou avançar 10 segundos'],
+      ['M', 'Silenciar ou reativar áudio'],
+      ['F', 'Alternar modo tela cheia'],
+      ['N', 'Criar anotação no tempo atual do vídeo'],
+      ['Ctrl+K / ⌘K', 'Focar barra de busca'],
+      ['Esc', 'Fechar janelas e painéis'],
+    ];
+    root.innerHTML = `
+      <div class="modal-backdrop" id="active-modal-backdrop">
+        <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-label="Atalhos de teclado">
+          <div class="modal-head">
+            <strong>Atalhos de Teclado</strong>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-close">${icon('close', 'icon-sm')}</button>
+          </div>
+          <div class="modal-body" style="display: flex; flex-direction: column; gap: 10px;">
+            ${rows
+              .map(
+                ([k, desc]) => `
+              <div style="display: flex; justify-content: space-between; align-items: center; padding: 6px 0; border-bottom: var(--hairline-soft);">
+                <span style="color: var(--on-surface-variant);">${desc}</span>
+                <kbd class="mono" style="background: var(--surface-high); padding: 3px 8px; border-radius: 5px; font-size: 0.78rem;">${k}</kbd>
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+      </div>
+    `;
+    bindModalClose();
+  }
+
+  function bindModalClose() {
+    document.getElementById('btn-modal-close')?.addEventListener('click', closeModal);
+    document.getElementById('active-modal-backdrop')?.addEventListener('click', (e) => {
+      if (e.target.id === 'active-modal-backdrop') closeModal();
+    });
+  }
+
+  function closeModal() {
+    const root = document.getElementById('modal-root');
+    if (root) root.innerHTML = '';
+  }
+
+  // Global keyboard shortcuts
+  document.addEventListener('keydown', (e) => {
+    const key = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && key === 'k') {
+      e.preventDefault();
+      const target =
+        document.getElementById('library-search-input') ||
+        document.querySelector('.syllabus-filter-input');
+      target?.focus();
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      closeModal();
+      if (state.drawerOpen) {
+        state.drawerOpen = false;
+        renderMobileDrawer();
+      }
+      return;
+    }
+
+    const activeTag = document.activeElement?.tagName;
+    const isTyping =
+      activeTag === 'INPUT' ||
+      activeTag === 'TEXTAREA' ||
+      activeTag === 'SELECT' ||
+      document.activeElement?.isContentEditable;
+    if (isTyping || state.route.name !== 'course') return;
+
+    const video = document.getElementById('lesson-video');
+    if (!video) return;
+
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (video.paused) video.play().catch(() => undefined);
+      else video.pause();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      video.currentTime = Math.max(0, video.currentTime - 5);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      video.currentTime = Math.min(video.duration || video.currentTime + 5, video.currentTime + 5);
+    } else if (key === 'j') {
+      e.preventDefault();
+      video.currentTime = Math.max(0, video.currentTime - 10);
+    } else if (key === 'l') {
+      e.preventDefault();
+      video.currentTime = Math.min(video.duration || video.currentTime + 10, video.currentTime + 10);
+    } else if (key === 'm') {
+      e.preventDefault();
+      document.getElementById('btn-mute-toggle')?.click();
+    } else if (key === 'f') {
+      e.preventDefault();
+      document.getElementById('btn-fullscreen')?.click();
+    } else if (key === 'n') {
+      e.preventDefault();
+      state.activeTab = 'notes';
+      state.noteTimestamp = video.currentTime || 0;
+      state.noteTimestampLocked = true;
+      renderTabPanel();
+      document.getElementById('new-note-content')?.focus();
+    } else if (e.key === '?') {
+      e.preventDefault();
+      openShortcutsModal();
+    }
+  });
+
+  window.addEventListener('popstate', handleRouteChange);
+  window.addEventListener('pagehide', () => flushVideoProgress(true));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushVideoProgress(true);
+  });
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+    });
+  }
+
+  handleRouteChange();
+})();
