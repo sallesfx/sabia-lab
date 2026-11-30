@@ -1,0 +1,26 @@
+services:
+  sabia-lab:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sabia-lab
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${SABIA_PORT:-8080}:8080"
+    environment:
+      SABIA_BIND_ADDR: "${SABIA_BIND_ADDR:-0.0.0.0:8080}"
+      COURSES_DIR: "/courses"
+      DATA_DIR: "/app/data"
+      WEB_DIR: "/app/web"
+      RUST_LOG: "${RUST_LOG:-sabia_lab=info,tower_http=info}"
+    volumes:
+      - "${HOST_COURSES_DIR:-./courses}:/courses:ro"
+      - sabia_lab_data:/app/data
+
+volumes:
+  sabia_lab_data:
+    driver: local
