@@ -4,7 +4,7 @@
   const SPEEDS = [1, 1.25, 1.5, 1.75, 2];
 
   const state = {
-    route: { name: 'library', courseId: null, lessonId: null },
+    route: { name: 'library', courseId: null, lessonId: null, tab: null },
     library: null,
     filterStatus: 'all',
     librarySearch: '',
@@ -17,11 +17,14 @@
     syllabusSearch: '',
     expandedModules: new Set(),
     drawerOpen: false,
+    modalOpen: false,
 
     speed: loadNumber('sabia_speed', 1),
     autoplay: loadBool('sabia_autoplay', true),
     volume: loadNumber('sabia_volume', 1),
     muted: loadBool('sabia_muted', false),
+    activeSubtitleIndex: 0,
+    openPlayerMenu: null,
 
     noteTimestamp: 0,
     noteTimestampLocked: false,
@@ -30,7 +33,10 @@
     lastSavedPos: -1,
     activeLessonMeta: null,
     controlsHideTimer: null,
-    subtitlesEnabled: true,
+    seekFlashTimer: null,
+
+    syncStatus: navigator.onLine ? 'saved' : 'offline',
+    syncLabel: navigator.onLine ? 'Sincronizado' : 'Sem rede',
   };
 
   function loadNumber(key, fallback) {
@@ -80,6 +86,27 @@
     return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
   }
 
+  function parseTimeInput(raw) {
+    const text = String(raw ?? '').trim();
+    if (!text) return null;
+    if (/^\d+(\.\d+)?$/.test(text)) {
+      const num = Number(text);
+      return Number.isFinite(num) && num >= 0 ? num : null;
+    }
+    const parts = text.split(':').map((p) => p.trim());
+    if (parts.length !== 2 && parts.length !== 3) return null;
+    const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+    if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) {
+      const [m, s] = nums;
+      if (s >= 60) return null;
+      return m * 60 + s;
+    }
+    const [h, m, s] = nums;
+    if (m >= 60 || s >= 60) return null;
+    return h * 3600 + m * 60 + s;
+  }
+
   function formatBytes(bytes) {
     const n = Number(bytes) || 0;
     if (n < 1024) return `${n} B`;
@@ -118,7 +145,7 @@
         if (/^__CODE_BLOCK_\d+__$/.test(para.trim())) {
           return para.trim();
         }
-        let html = para
+        const html = para
           .replace(/`([^`\n]+)`/g, '<code>$1</code>')
           .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
           .replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
@@ -172,7 +199,36 @@
     root.appendChild(el);
     setTimeout(() => {
       el.remove();
-    }, 3200);
+    }, 3400);
+  }
+
+  function setSyncStatus(status, label) {
+    state.syncStatus = status;
+    state.syncLabel = label;
+    document.querySelectorAll('[data-sync-pill]').forEach((el) => {
+      el.className = `sync-pill is-${status}`;
+      const dotClass =
+        status === 'saving'
+          ? 'dot-amber'
+          : status === 'error' || status === 'offline'
+            ? 'dot-error'
+            : 'dot-emerald';
+      el.innerHTML = `<span class="dot ${dotClass}"></span><span>${esc(label)}</span>`;
+    });
+  }
+
+  function renderSyncPill() {
+    const dotClass =
+      state.syncStatus === 'saving'
+        ? 'dot-amber'
+        : state.syncStatus === 'error' || state.syncStatus === 'offline'
+          ? 'dot-error'
+          : 'dot-emerald';
+    return `<span class="sync-pill is-${state.syncStatus}" data-sync-pill><span class="dot ${dotClass}"></span><span>${esc(state.syncLabel)}</span></span>`;
+  }
+
+  function updateBodyScrollLock() {
+    document.body.classList.toggle('is-modal-open', Boolean(state.drawerOpen || state.modalOpen));
   }
 
   async function api(path, options = {}) {
@@ -181,7 +237,18 @@
       opts.headers = { 'Content-Type': 'application/json', ...(opts.headers || {}) };
       opts.body = JSON.stringify(opts.body);
     }
-    const res = await fetch(`/api${path}`, opts);
+
+    let res;
+    try {
+      res = await fetch(`/api${path}`, opts);
+    } catch {
+      setSyncStatus(
+        navigator.onLine ? 'error' : 'offline',
+        navigator.onLine ? 'Sem resposta' : 'Offline'
+      );
+      throw new Error('Falha de conexão com o servidor. Verifique sua rede ou Tailscale.');
+    }
+
     if (!res.ok) {
       let msg = `Erro ${res.status}`;
       try {
@@ -189,6 +256,9 @@
         if (data && data.error) msg = data.error;
       } catch {
         // ignore parse failure
+      }
+      if (res.status >= 500) {
+        setSyncStatus('error', 'Erro no servidor');
       }
       throw new Error(msg);
     }
@@ -224,6 +294,8 @@
     state.route = parseRoute();
     closeModal();
     state.drawerOpen = false;
+    state.openPlayerMenu = null;
+    updateBodyScrollLock();
     state.editingNoteId = null;
 
     if (state.route.name === 'library') {
@@ -240,6 +312,7 @@
   async function loadLibrary() {
     try {
       state.library = await api('/library');
+      setSyncStatus('saved', 'Sincronizado');
       renderLibrary();
     } catch (err) {
       renderFatalError(err.message);
@@ -249,11 +322,21 @@
   async function triggerRescan() {
     if (state.isScanning) return;
     state.isScanning = true;
-    renderLibrary();
+    const topBtn = document.getElementById('btn-rescan-top');
+    const emptyBtn = document.getElementById('btn-empty-rescan');
+    [topBtn, emptyBtn].forEach((btn) => {
+      if (!btn) return;
+      btn.disabled = true;
+      btn.innerHTML = `${icon('sync', 'icon-sm spin')}<span>Escaneando...</span>`;
+    });
+    setSyncStatus('saving', 'Escaneando...');
+
     try {
       state.library = await api('/rescan', { method: 'POST' });
+      setSyncStatus('saved', 'Sincronizado');
       showToast('Biblioteca re-escaneada com sucesso.', 'success');
     } catch (err) {
+      setSyncStatus('error', 'Falha no scan');
       showToast(err.message, 'error');
     } finally {
       state.isScanning = false;
@@ -273,6 +356,7 @@
         firstLessonInCourse(course);
 
       state.activeLessonId = targetLesson ? targetLesson.id : null;
+      state.activeSubtitleIndex = resolveDefaultSubtitleIndex(targetLesson);
       state.expandedModules.clear();
       if (targetLesson) {
         state.expandedModules.add(targetLesson.module_id);
@@ -286,10 +370,17 @@
       }
 
       await loadNotesForActiveLesson();
+      setSyncStatus('saved', 'Sincronizado');
       renderCourseWorkspace();
     } catch (err) {
       renderFatalError(err.message);
     }
+  }
+
+  function resolveDefaultSubtitleIndex(lesson) {
+    if (!lesson || !lesson.subtitles || lesson.subtitles.length === 0) return -1;
+    const defIdx = lesson.subtitles.findIndex((s) => s.default);
+    return defIdx >= 0 ? defIdx : 0;
   }
 
   async function loadNotesForActiveLesson() {
@@ -354,6 +445,7 @@
       </main>
     `;
     document.getElementById('btn-error-home')?.addEventListener('click', () => navigate('/'));
+    bindNavLinks();
   }
 
   function renderHeader({ showBack = false, course = null } = {}) {
@@ -371,13 +463,24 @@
       `
       : '';
 
+    const mobileProgress = course
+      ? `
+        <div class="mobile-course-progress" id="mobile-course-progress">
+          <div class="progress-track">
+            <div class="progress-fill ${course.progress_percent === 100 ? 'is-done' : ''}" style="width: ${course.progress_percent}%"></div>
+          </div>
+          <span class="mono" style="font-size: 0.7rem; color: var(--primary);">${course.progress_percent}%</span>
+        </div>
+      `
+      : '';
+
     const rightControls = course
       ? `
-        <button class="btn btn-secondary btn-sm mobile-only" id="btn-open-drawer-top" type="button">
+        <button class="btn btn-secondary btn-sm mobile-only" id="btn-open-drawer-top" type="button" aria-label="Abrir ementa do curso">
           ${icon('list', 'icon-sm')}
           <span>Ementa</span>
         </button>
-        <button class="btn btn-ghost btn-icon" id="btn-shortcuts" title="Atalhos de teclado (?)" type="button" aria-label="Atalhos de teclado">
+        <button class="btn btn-ghost btn-icon desktop-shortcuts-btn" id="btn-shortcuts" title="Atalhos de teclado (?)" type="button" aria-label="Atalhos de teclado">
           ${icon('keyboard')}
         </button>
       `
@@ -391,21 +494,26 @@
     return `
       <header class="topbar">
         <div class="topbar-inner">
-          <div class="brand-link">
+          <div class="topbar-left">
             ${showBack ? `
-              <button class="btn btn-secondary btn-sm" id="btn-back-library" type="button">
+              <button class="btn btn-secondary btn-sm" id="btn-back-library" type="button" aria-label="Voltar para cursos">
                 ${icon('back', 'icon-sm')}
-                <span>Cursos</span>
+                <span class="btn-back-label">Cursos</span>
               </button>
             ` : ''}
             <a href="/" class="brand-link" data-nav="/">
               <img src="/assets/logo.svg" alt="Sabiá-Lab" class="brand-logo" />
               <div class="brand-text">
-                <div class="brand-row">
-                  <span class="brand-name">Sabiá-Lab</span>
-                  <span class="brand-badge">Local</span>
-                </div>
-                <span class="brand-sub truncate">${course ? esc(course.title) : 'Estudo Pessoal'}</span>
+                ${course ? `
+                  <span class="brand-name truncate">${esc(course.title)}</span>
+                  ${mobileProgress}
+                ` : `
+                  <div class="brand-row">
+                    <span class="brand-name">Sabiá-Lab</span>
+                    <span class="brand-badge">Local</span>
+                  </div>
+                  <span class="brand-sub truncate">Estudo Pessoal</span>
+                `}
               </div>
             </a>
           </div>
@@ -429,13 +537,11 @@
     `;
   }
 
-  function renderLibrary() {
+  function getFilteredCourses() {
     const lib = state.library;
-    if (!lib) return;
-
-    const app = document.getElementById('app');
+    if (!lib) return [];
     const query = state.librarySearch.trim().toLowerCase();
-    const filtered = lib.courses.filter((c) => {
+    return lib.courses.filter((c) => {
       const matchesStatus = state.filterStatus === 'all' || c.status === state.filterStatus;
       const matchesSearch =
         !query ||
@@ -444,7 +550,13 @@
         (c.last_lesson_title && c.last_lesson_title.toLowerCase().includes(query));
       return matchesStatus && matchesSearch;
     });
+  }
 
+  function renderLibrary() {
+    const lib = state.library;
+    if (!lib) return;
+
+    const app = document.getElementById('app');
     const cw = lib.continue_watching;
     const cwPercent =
       cw && cw.duration_seconds > 0
@@ -513,44 +625,6 @@
       `
       : '';
 
-    const coursesMarkup =
-      lib.courses.length === 0
-        ? `
-          <div class="empty-state">
-            <img src="/assets/logo.svg" alt="" width="48" height="48" />
-            <h3>Nenhum curso encontrado ainda</h3>
-            <p>
-              ${lib.courses_dir_exists
-                ? `A pasta <code class="mono">${esc(lib.courses_dir)}</code> ainda não possui vídeos suportados (.mp4, .mkv, .webm, .mov, .m4v).`
-                : `A pasta configurada <code class="mono">${esc(lib.courses_dir)}</code> ainda não existe ou não foi montada.`}
-            </p>
-            <pre class="tree-preview">${esc(lib.courses_dir)}/
-├── 01 - Nome do Curso/
-│   ├── 01 - Módulo Inicial/
-│   │   ├── 01 - Primeira Aula.mp4
-│   │   ├── 01 - Primeira Aula.srt
-│   │   └── 01 - Primeira Aula.pdf
-│   └── Apostila_Geral.pdf</pre>
-            <button class="btn btn-primary" id="btn-empty-rescan" type="button">
-              ${icon('sync', `icon-sm ${state.isScanning ? 'spin' : ''}`)}
-              <span>Escanear pasta agora</span>
-            </button>
-          </div>
-        `
-        : filtered.length === 0
-          ? `
-            <div class="empty-state">
-              <h3>Nenhum curso corresponde ao filtro atual</h3>
-              <p>Tente limpar a busca ou selecionar outra categoria de progresso.</p>
-              <button class="btn btn-secondary" id="btn-clear-filters" type="button">Mostrar todos os cursos</button>
-            </div>
-          `
-          : `
-            <div class="courses-grid">
-              ${filtered.map(renderCourseCard).join('')}
-            </div>
-          `;
-
     app.innerHTML = `
       ${renderHeader()}
       <main class="page-container">
@@ -570,11 +644,13 @@
             <span class="kbd-hint">Ctrl+K</span>
           </div>
 
-          <div class="filter-strip" role="tablist" aria-label="Filtrar por status">
-            ${renderFilterPill('all', 'Todos', lib.stats.total_courses)}
-            ${renderFilterPill('in_progress', 'Em andamento', lib.stats.in_progress_courses)}
-            ${renderFilterPill('completed', 'Concluídos', lib.stats.completed_courses)}
-            ${renderFilterPill('not_started', 'Não iniciados', lib.stats.not_started_courses)}
+          <div class="filter-strip-wrap" id="filter-strip-wrap">
+            <div class="filter-strip" id="library-filter-strip" role="tablist" aria-label="Filtrar por status">
+              ${renderFilterPill('all', 'Todos', lib.stats.total_courses)}
+              ${renderFilterPill('in_progress', 'Em andamento', lib.stats.in_progress_courses)}
+              ${renderFilterPill('completed', 'Concluídos', lib.stats.completed_courses)}
+              ${renderFilterPill('not_started', 'Não iniciados', lib.stats.not_started_courses)}
+            </div>
           </div>
 
           <div class="scan-bar">
@@ -582,8 +658,9 @@
               <span style="color: var(--primary); display: inline-flex;">${icon('folder', 'icon-sm')}</span>
               <span class="truncate" title="${esc(lib.courses_dir)}">${esc(lib.courses_dir)}</span>
             </div>
-            <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
               <span class="mono">${formatBytes(lib.stats.total_size_bytes)} • ${lib.stats.total_lessons} aulas</span>
+              ${renderSyncPill()}
               <span style="color: var(--secondary);">Último scan ${esc(formatRelativeDate(lib.scanned_at) || 'agora')}</span>
             </div>
           </div>
@@ -592,17 +669,93 @@
         <section style="display: flex; flex-direction: column; gap: 14px;">
           <div class="section-head">
             <h2 class="section-title">Sua Biblioteca</h2>
-            <span class="mono" style="font-size: 0.78rem; color: var(--on-surface-variant);">
-              ${filtered.length} ${filtered.length === 1 ? 'curso' : 'cursos'}
-            </span>
+            <span class="mono" id="library-courses-count" style="font-size: 0.78rem; color: var(--on-surface-variant);"></span>
           </div>
-          ${coursesMarkup}
+          <div id="library-courses-container"></div>
         </section>
       </main>
       ${renderFooter()}
     `;
 
-    bindLibraryEvents();
+    bindLibraryStaticEvents();
+    updateLibraryResults();
+    updateFilterStripFades();
+  }
+
+  function updateLibraryResults() {
+    const lib = state.library;
+    if (!lib) return;
+
+    const filtered = getFilteredCourses();
+    const countEl = document.getElementById('library-courses-count');
+    if (countEl) {
+      countEl.textContent = `${filtered.length} ${filtered.length === 1 ? 'curso' : 'cursos'}`;
+    }
+
+    document.querySelectorAll('#library-filter-strip [data-filter]').forEach((btn) => {
+      const key = btn.getAttribute('data-filter');
+      btn.classList.toggle('is-active', key === state.filterStatus);
+    });
+
+    const container = document.getElementById('library-courses-container');
+    if (!container) return;
+
+    if (lib.courses.length === 0) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <img src="/assets/logo.svg" alt="" width="48" height="48" />
+          <h3>Nenhum curso encontrado ainda</h3>
+          <p>
+            ${lib.courses_dir_exists
+              ? `A pasta <code class="mono">${esc(lib.courses_dir)}</code> ainda não possui vídeos suportados (.mp4, .mkv, .webm, .mov, .m4v).`
+              : `A pasta configurada <code class="mono">${esc(lib.courses_dir)}</code> ainda não existe ou não foi montada.`}
+          </p>
+          <pre class="tree-preview">${esc(lib.courses_dir)}/
+├── 01 - Nome do Curso/
+│   ├── 01 - Módulo Inicial/
+│   │   ├── 01 - Primeira Aula.mp4
+│   │   ├── 01 - Primeira Aula.srt
+│   │   └── 01 - Primeira Aula.pdf
+│   └── Apostila_Geral.pdf</pre>
+          <button class="btn btn-primary" id="btn-empty-rescan" type="button">
+            ${icon('sync', `icon-sm ${state.isScanning ? 'spin' : ''}`)}
+            <span>Escanear pasta agora</span>
+          </button>
+        </div>
+      `;
+      document.getElementById('btn-empty-rescan')?.addEventListener('click', triggerRescan);
+      return;
+    }
+
+    if (filtered.length === 0) {
+      container.innerHTML = `
+        <div class="empty-state">
+          <h3>Nenhum curso corresponde ao filtro atual</h3>
+          <p>Tente limpar a busca ou selecionar outra categoria de progresso.</p>
+          <button class="btn btn-secondary" id="btn-clear-filters" type="button">Mostrar todos os cursos</button>
+        </div>
+      `;
+      document.getElementById('btn-clear-filters')?.addEventListener('click', () => {
+        state.filterStatus = 'all';
+        state.librarySearch = '';
+        const input = document.getElementById('library-search-input');
+        if (input) input.value = '';
+        updateLibraryResults();
+      });
+      return;
+    }
+
+    container.innerHTML = `<div class="courses-grid">${filtered.map(renderCourseCard).join('')}</div>`;
+    bindNavLinks(container);
+  }
+
+  function updateFilterStripFades() {
+    const wrap = document.getElementById('filter-strip-wrap');
+    const strip = document.getElementById('library-filter-strip');
+    if (!wrap || !strip) return;
+    const maxScroll = strip.scrollWidth - strip.clientWidth;
+    wrap.classList.toggle('has-left-fade', strip.scrollLeft > 6);
+    wrap.classList.toggle('has-right-fade', maxScroll - strip.scrollLeft > 6);
   }
 
   function renderFilterPill(key, label, count) {
@@ -670,39 +823,31 @@
     `;
   }
 
-  function bindLibraryEvents() {
+  function bindLibraryStaticEvents() {
     document.getElementById('btn-rescan-top')?.addEventListener('click', triggerRescan);
-    document.getElementById('btn-empty-rescan')?.addEventListener('click', triggerRescan);
-    document.getElementById('btn-clear-filters')?.addEventListener('click', () => {
-      state.filterStatus = 'all';
-      state.librarySearch = '';
-      renderLibrary();
-    });
 
     const searchInput = document.getElementById('library-search-input');
     searchInput?.addEventListener('input', (e) => {
-      const pos = e.target.selectionStart;
       state.librarySearch = e.target.value;
-      renderLibrary();
-      const refreshed = document.getElementById('library-search-input');
-      if (refreshed) {
-        refreshed.focus();
-        refreshed.setSelectionRange(pos, pos);
-      }
+      updateLibraryResults();
     });
 
-    document.querySelectorAll('[data-filter]').forEach((btn) => {
+    const strip = document.getElementById('library-filter-strip');
+    strip?.addEventListener('scroll', updateFilterStripFades, { passive: true });
+    strip?.querySelectorAll('[data-filter]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.filterStatus = btn.getAttribute('data-filter') || 'all';
-        renderLibrary();
+        updateLibraryResults();
       });
     });
 
     bindNavLinks();
   }
 
-  function bindNavLinks() {
-    document.querySelectorAll('[data-nav]').forEach((el) => {
+  function bindNavLinks(scope = document) {
+    scope.querySelectorAll('[data-nav]').forEach((el) => {
+      if (el.dataset.navBound) return;
+      el.dataset.navBound = '1';
       el.addEventListener('click', (e) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
         e.preventDefault();
@@ -729,6 +874,7 @@
     state.noteTimestampLocked = false;
     state.lastSavedPos = lesson.position_seconds || 0;
     state.lastSavedAtMs = Date.now();
+    state.openPlayerMenu = null;
 
     const posInfo = getActiveLessonPositionIndex();
     const app = document.getElementById('app');
@@ -743,8 +889,11 @@
               Aula ${posInfo.index} de ${posInfo.total}
             </span>
           </div>
-          <div class="mono" id="subbar-completion" style="font-size: 0.78rem; color: var(--secondary);">
-            ${course.completed_lessons}/${course.lesson_count} concluídas (${course.progress_percent}%)
+          <div style="display: flex; align-items: center; gap: 12px;">
+            ${renderSyncPill()}
+            <div class="mono" id="subbar-completion" style="font-size: 0.78rem; color: var(--secondary);">
+              ${course.completed_lessons}/${course.lesson_count} concluídas (${course.progress_percent}%)
+            </div>
           </div>
         </div>
       </section>
@@ -763,29 +912,38 @@
                 <span class="shortcut-item"><kbd>F</kbd>Tela Cheia</span>
                 <span class="shortcut-item"><kbd>N</kbd>Nova Nota</span>
               </div>
-              <span class="mono" style="color: var(--secondary);">Sincronização ativa</span>
+              ${renderSyncPill()}
             </div>
 
             <div class="lesson-meta-card" id="lesson-meta-card">
               ${renderLessonMetaInner(lesson, posInfo)}
             </div>
 
+            <button type="button" class="syllabus-quick-bar mobile-only-flex" id="btn-open-drawer-bar">
+              <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+                <span style="color: var(--primary); display: inline-flex;">${icon('list')}</span>
+                <div style="min-width: 0;">
+                  <div style="font-weight: 600; font-size: 0.88rem;">Ementa do curso</div>
+                  <div class="truncate" style="font-size: 0.76rem; color: var(--on-surface-variant);">
+                    ${esc(lesson.module_title)} • Aula ${posInfo.index}/${posInfo.total}
+                  </div>
+                </div>
+              </div>
+              <span class="pill pill-amber">${course.completed_lessons}/${course.lesson_count}</span>
+            </button>
+
             <div class="tabs-card">
               <div class="tabs-bar">
                 <div class="tabs-group" role="tablist">
-                  <button type="button" class="tab-btn ${state.activeTab === 'notes' ? 'is-active' : ''}" id="tab-btn-notes">
+                  <button type="button" class="tab-btn ${state.activeTab === 'notes' ? 'is-active' : ''}" id="tab-btn-notes" role="tab" aria-selected="${state.activeTab === 'notes'}">
                     ${icon('note', 'icon-sm')}
                     <span>Anotações</span>
                     <span class="filter-count" id="notes-count-badge">${state.notes.length}</span>
                   </button>
-                  <button type="button" class="tab-btn ${state.activeTab === 'materials' ? 'is-active' : ''}" id="tab-btn-materials">
+                  <button type="button" class="tab-btn ${state.activeTab === 'materials' ? 'is-active' : ''}" id="tab-btn-materials" role="tab" aria-selected="${state.activeTab === 'materials'}">
                     ${icon('file', 'icon-sm')}
                     <span>Materiais</span>
                     <span class="filter-count">${lesson.materials.length}</span>
-                  </button>
-                  <button type="button" class="tab-btn mobile-only" id="tab-btn-drawer">
-                    ${icon('list', 'icon-sm')}
-                    <span>Ementa</span>
                   </button>
                 </div>
               </div>
@@ -811,12 +969,16 @@
   function renderPlayerMarkup(lesson) {
     const tracks = lesson.subtitles
       .map(
-        (sub) =>
-          `<track kind="subtitles" src="${esc(sub.url)}" srclang="${esc(sub.lang)}" label="${esc(sub.label)}" ${sub.default ? 'default' : ''} />`
+        (sub, idx) =>
+          `<track kind="subtitles" src="${esc(sub.url)}" srclang="${esc(sub.lang)}" label="${esc(sub.label)}" ${idx === state.activeSubtitleIndex ? 'default' : ''} />`
       )
       .join('');
 
     const hasSubs = lesson.subtitles.length > 0;
+    const activeSub =
+      state.activeSubtitleIndex >= 0 ? lesson.subtitles[state.activeSubtitleIndex] : null;
+    const ccLabel = activeSub ? activeSub.label : 'Off';
+
     const speedPills = SPEEDS.map(
       (s) =>
         `<button type="button" class="speed-pill ${s === state.speed ? 'is-active' : ''}" data-speed="${s}">${s}x</button>`
@@ -845,8 +1007,16 @@
             <span class="dot dot-amber"></span>
             <span class="truncate">${esc(lesson.title)}</span>
           </div>
-          <div style="display: flex; align-items: center; gap: 6px;">
-            <button type="button" class="speed-cycle-mobile" id="btn-speed-mobile">${state.speed}x</button>
+          <div class="player-hud-actions">
+            ${hasSubs ? `
+              <button type="button" class="player-hud-btn ${activeSub ? 'is-active' : ''}" id="btn-cc-menu-mobile" aria-label="Legendas">
+                ${icon('cc', 'icon-sm')}
+                <span>${esc(ccLabel)}</span>
+              </button>
+            ` : ''}
+            <button type="button" class="player-hud-btn" id="btn-speed-menu" aria-label="Velocidade de reprodução">
+              <span>${state.speed}x</span>
+            </button>
           </div>
         </div>
 
@@ -854,8 +1024,12 @@
           ${icon('play', 'icon-lg')}
         </button>
 
+        <div class="player-seek-flash" id="player-seek-flash" aria-hidden="true"></div>
+        <div id="player-popover-host"></div>
+
         <div class="player-controls" id="player-controls">
           <div class="scrubber-wrap" id="scrubber-wrap" role="slider" aria-label="Linha do tempo do vídeo" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(initialPct)}">
+            <div class="scrubber-preview" id="scrubber-preview">00:00</div>
             <div class="scrubber-rail">
               <div class="scrubber-buffer" id="scrubber-buffer" style="width: 0%;"></div>
               <div class="scrubber-fill" id="scrubber-fill" style="width: ${initialPct}%;"></div>
@@ -869,12 +1043,12 @@
               <button type="button" class="ctrl-btn" id="btn-play-toggle" title="Play/Pause (Espaço)" aria-label="Reproduzir ou pausar">
                 ${icon('play')}
               </button>
-              <button type="button" class="ctrl-btn" id="btn-seek-back" title="Voltar 10s (J)" aria-label="Voltar 10 segundos">
+              <button type="button" class="ctrl-btn ctrl-btn-skip" id="btn-seek-back" title="Voltar 10s (J)" aria-label="Voltar 10 segundos">
                 ${icon('skipBack', 'icon-sm')}
-                <span class="mono" style="font-size: 0.7rem;">10s</span>
+                <span class="skip-label">10s</span>
               </button>
-              <button type="button" class="ctrl-btn" id="btn-seek-fwd" title="Avançar 10s (L)" aria-label="Avançar 10 segundos">
-                <span class="mono" style="font-size: 0.7rem;">10s</span>
+              <button type="button" class="ctrl-btn ctrl-btn-skip" id="btn-seek-fwd" title="Avançar 10s (L)" aria-label="Avançar 10 segundos">
+                <span class="skip-label">10s</span>
                 ${icon('skipFwd', 'icon-sm')}
               </button>
               <div class="time-readout">
@@ -904,9 +1078,9 @@
                 ${speedPills}
               </div>
               ${hasSubs ? `
-                <button type="button" class="ctrl-btn ${state.subtitlesEnabled ? 'is-active' : ''}" id="btn-cc-toggle" title="Alternar legendas" aria-label="Alternar legendas">
+                <button type="button" class="ctrl-btn desktop-cc-btn ${activeSub ? 'is-active' : ''}" id="btn-cc-menu-desktop" title="Legendas" aria-label="Selecionar legendas">
                   ${icon('cc')}
-                  <span class="mono" style="font-size: 0.72rem;">${esc(lesson.subtitles[0].label)}</span>
+                  <span class="mono" style="font-size: 0.72rem;">${esc(ccLabel)}</span>
                 </button>
               ` : ''}
               <button type="button" class="ctrl-btn" id="btn-fullscreen" title="Tela cheia (F)" aria-label="Tela cheia">
@@ -929,10 +1103,13 @@
     return `
       <div class="lesson-meta-top">
         <div class="lesson-kicker">
-          <span>${esc(lesson.module_title)}</span>
-          <span>•</span>
-          <span class="mono" style="color: var(--primary);">Aula ${posInfo.index} de ${posInfo.total}</span>
-          ${lesson.completed ? '<span class="pill pill-emerald">Concluída</span>' : ''}
+          <div class="lesson-kicker-left">
+            <span>${esc(lesson.module_title)}</span>
+            <span>•</span>
+            <span class="mono" style="color: var(--primary);">Aula ${posInfo.index} de ${posInfo.total}</span>
+            ${lesson.completed ? '<span class="pill pill-emerald">Concluída</span>' : ''}
+          </div>
+          <span class="mobile-only-flex">${renderSyncPill()}</span>
         </div>
         <h1 class="lesson-title">${esc(lesson.title)}</h1>
         <div style="display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.78rem; color: var(--on-surface-variant);">
@@ -942,27 +1119,35 @@
         </div>
       </div>
 
-      <div class="lesson-actions-row">
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-prev-lesson" ${!lesson.prev_lesson_id ? 'disabled style="opacity:0.45;cursor:not-allowed;"' : ''}>
-          ${icon('back', 'icon-sm')}
-          <span>Anterior</span>
-        </button>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-next-lesson" ${!lesson.next_lesson_id ? 'disabled style="opacity:0.45;cursor:not-allowed;"' : ''}>
-          <span>Próxima</span>
-          ${icon('forward', 'icon-sm')}
-        </button>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-autoplay-toggle">
-          <span>Autoplay: ${state.autoplay ? 'Ligado' : 'Desligado'}</span>
-        </button>
-        <button type="button" class="${completeBtnClass}" id="btn-toggle-complete">
-          ${icon('checkCircle', 'icon-sm')}
-          <span>${completeLabel}</span>
-        </button>
-        <button type="button" class="btn btn-primary" id="btn-complete-and-next">
-          ${icon('check', 'icon-sm')}
-          <span>${primaryCtaLabel}</span>
-          ${lesson.next_lesson_id ? icon('forward', 'icon-sm') : ''}
-        </button>
+      <div class="lesson-actions">
+        <div class="lesson-actions-primary">
+          <button type="button" class="btn btn-primary" id="btn-complete-and-next">
+            ${icon('check', 'icon-sm')}
+            <span>${primaryCtaLabel}</span>
+            ${lesson.next_lesson_id ? icon('forward', 'icon-sm') : ''}
+          </button>
+        </div>
+
+        <div class="lesson-actions-nav">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-prev-lesson" ${!lesson.prev_lesson_id ? 'disabled' : ''}>
+            ${icon('back', 'icon-sm')}
+            <span>Anterior</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-next-lesson" ${!lesson.next_lesson_id ? 'disabled' : ''}>
+            <span>Próxima</span>
+            ${icon('forward', 'icon-sm')}
+          </button>
+        </div>
+
+        <div class="lesson-actions-toggles">
+          <button type="button" class="${completeBtnClass}" id="btn-toggle-complete">
+            ${icon('checkCircle', 'icon-sm')}
+            <span>${completeLabel}</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-autoplay-toggle">
+            <span>Autoplay: ${state.autoplay ? 'Ligado' : 'Desligado'}</span>
+          </button>
+        </div>
       </div>
     `;
   }
@@ -980,8 +1165,101 @@
       const tracks = video.textTracks;
       if (!tracks) return;
       for (let i = 0; i < tracks.length; i += 1) {
-        tracks[i].mode = state.subtitlesEnabled && i === 0 ? 'showing' : 'hidden';
+        tracks[i].mode = i === state.activeSubtitleIndex ? 'showing' : 'hidden';
       }
+      const activeSub =
+        state.activeSubtitleIndex >= 0 ? lesson.subtitles[state.activeSubtitleIndex] : null;
+      const label = activeSub ? activeSub.label : 'Off';
+      const mob = document.getElementById('btn-cc-menu-mobile');
+      if (mob) {
+        mob.classList.toggle('is-active', Boolean(activeSub));
+        const span = mob.querySelector('span');
+        if (span) span.textContent = label;
+      }
+      const desk = document.getElementById('btn-cc-menu-desktop');
+      if (desk) {
+        desk.classList.toggle('is-active', Boolean(activeSub));
+        const span = desk.querySelector('span');
+        if (span) span.textContent = label;
+      }
+    };
+
+    const renderPlayerPopover = () => {
+      const host = document.getElementById('player-popover-host');
+      if (!host) return;
+      if (!state.openPlayerMenu) {
+        host.innerHTML = '';
+        return;
+      }
+
+      if (state.openPlayerMenu === 'speed') {
+        host.innerHTML = `
+          <div class="player-popover" role="menu" aria-label="Velocidade de reprodução">
+            <div class="player-popover-title">Velocidade</div>
+            ${SPEEDS.map((s) => `
+              <button type="button" class="player-popover-item ${s === state.speed ? 'is-active' : ''}" data-pick-speed="${s}" role="menuitemradio" aria-checked="${s === state.speed}">
+                <span class="mono">${s}x</span>
+                ${s === state.speed ? icon('check', 'icon-sm') : ''}
+              </button>
+            `).join('')}
+          </div>
+        `;
+        host.querySelectorAll('[data-pick-speed]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            setSpeed(Number(btn.getAttribute('data-pick-speed')));
+            state.openPlayerMenu = null;
+            renderPlayerPopover();
+          });
+        });
+      } else if (state.openPlayerMenu === 'cc') {
+        host.innerHTML = `
+          <div class="player-popover" role="menu" aria-label="Selecionar legenda">
+            <div class="player-popover-title">Legendas</div>
+            <button type="button" class="player-popover-item ${state.activeSubtitleIndex === -1 ? 'is-active' : ''}" data-pick-cc="-1" role="menuitemradio" aria-checked="${state.activeSubtitleIndex === -1}">
+              <span>Desativadas</span>
+              ${state.activeSubtitleIndex === -1 ? icon('check', 'icon-sm') : ''}
+            </button>
+            ${lesson.subtitles
+              .map(
+                (sub, idx) => `
+              <button type="button" class="player-popover-item ${state.activeSubtitleIndex === idx ? 'is-active' : ''}" data-pick-cc="${idx}" role="menuitemradio" aria-checked="${state.activeSubtitleIndex === idx}">
+                <span class="truncate">${esc(sub.label)}</span>
+                ${state.activeSubtitleIndex === idx ? icon('check', 'icon-sm') : ''}
+              </button>
+            `
+              )
+              .join('')}
+          </div>
+        `;
+        host.querySelectorAll('[data-pick-cc]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            state.activeSubtitleIndex = Number(btn.getAttribute('data-pick-cc'));
+            syncTracksVisibility();
+            state.openPlayerMenu = null;
+            renderPlayerPopover();
+          });
+        });
+      }
+    };
+
+    const closePlayerMenu = () => {
+      if (state.openPlayerMenu) {
+        state.openPlayerMenu = null;
+        renderPlayerPopover();
+      }
+    };
+
+    const flashSeekFeedback = (label) => {
+      const flash = document.getElementById('player-seek-flash');
+      if (!flash) return;
+      flash.textContent = label;
+      flash.classList.add('is-visible');
+      clearTimeout(state.seekFlashTimer);
+      state.seekFlashTimer = setTimeout(() => {
+        flash.classList.remove('is-visible');
+      }, 650);
     };
 
     video.addEventListener('loadedmetadata', () => {
@@ -1003,12 +1281,15 @@
       clearTimeout(state.controlsHideTimer);
       if (!video.paused) {
         state.controlsHideTimer = setTimeout(() => {
-          shell.classList.remove('show-controls');
-        }, 2600);
+          if (!state.openPlayerMenu) {
+            shell.classList.remove('show-controls');
+          }
+        }, 2800);
       }
     };
 
     const togglePlay = () => {
+      closePlayerMenu();
       if (video.paused) {
         video.play().catch(() => undefined);
       } else {
@@ -1016,17 +1297,70 @@
       }
     };
 
-    video.addEventListener('click', togglePlay);
-    shell.addEventListener('mousemove', bumpControlsVisibility);
-    shell.addEventListener('touchstart', bumpControlsVisibility, { passive: true });
-    document.getElementById('btn-play-center')?.addEventListener('click', togglePlay);
-    document.getElementById('btn-play-toggle')?.addEventListener('click', togglePlay);
+    // Predictable pointer handling: mouse click toggles Play/Pause; touch single-tap toggles HUD, double-tap seeks/toggles.
+    let lastTouchTapTime = 0;
+    let singleTapTimer = null;
+    video.addEventListener('pointerup', (e) => {
+      if (state.openPlayerMenu) {
+        closePlayerMenu();
+        return;
+      }
+      if (e.pointerType === 'mouse') {
+        togglePlay();
+        return;
+      }
 
-    document.getElementById('btn-seek-back')?.addEventListener('click', () => {
+      const now = Date.now();
+      const rect = video.getBoundingClientRect();
+      const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+
+      if (now - lastTouchTapTime < 280) {
+        clearTimeout(singleTapTimer);
+        lastTouchTapTime = 0;
+        if (relX < 0.33) {
+          video.currentTime = Math.max(0, video.currentTime - 10);
+          flashSeekFeedback('−10s');
+          bumpControlsVisibility();
+        } else if (relX > 0.67) {
+          const max = Number.isFinite(video.duration) ? video.duration : video.currentTime + 10;
+          video.currentTime = Math.min(max, video.currentTime + 10);
+          flashSeekFeedback('+10s');
+          bumpControlsVisibility();
+        } else {
+          togglePlay();
+          flashSeekFeedback(video.paused ? 'Pausado' : 'Reproduzindo');
+        }
+      } else {
+        lastTouchTapTime = now;
+        clearTimeout(singleTapTimer);
+        singleTapTimer = setTimeout(() => {
+          if (shell.classList.contains('show-controls') && !video.paused) {
+            shell.classList.remove('show-controls');
+          } else {
+            bumpControlsVisibility();
+          }
+        }, 240);
+      }
+    });
+
+    shell.addEventListener('mousemove', bumpControlsVisibility);
+    document.getElementById('player-controls')?.addEventListener('pointerdown', (e) => e.stopPropagation());
+    document.getElementById('btn-play-center')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      togglePlay();
+    });
+    document.getElementById('btn-play-toggle')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      togglePlay();
+    });
+
+    document.getElementById('btn-seek-back')?.addEventListener('click', (e) => {
+      e.stopPropagation();
       video.currentTime = Math.max(0, video.currentTime - 10);
       bumpControlsVisibility();
     });
-    document.getElementById('btn-seek-fwd')?.addEventListener('click', () => {
+    document.getElementById('btn-seek-fwd')?.addEventListener('click', (e) => {
+      e.stopPropagation();
       const max = Number.isFinite(video.duration) ? video.duration : video.currentTime + 10;
       video.currentTime = Math.min(max, video.currentTime + 10);
       bumpControlsVisibility();
@@ -1080,31 +1414,65 @@
       await handleCompleteLesson(state.autoplay && Boolean(lesson.next_lesson_id));
     });
 
-    // Scrubber drag/click
+    // Scrubber drag/hover with time preview + touch marker handling
     const scrubber = document.getElementById('scrubber-wrap');
+    const previewEl = document.getElementById('scrubber-preview');
     if (scrubber) {
       let dragging = false;
+
+      const updatePreviewAt = (clientX) => {
+        if (!previewEl || !Number.isFinite(video.duration) || video.duration <= 0) return;
+        const rect = scrubber.getBoundingClientRect();
+        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
+        const sec = ratio * video.duration;
+        const clampedPct = Math.min(92, Math.max(8, ratio * 100));
+        const nearbyNote = state.notes.find((n) => Math.abs(n.timestamp_seconds - sec) <= Math.max(2.5, video.duration * 0.012));
+        previewEl.textContent = nearbyNote
+          ? `${formatTime(sec)} • ${nearbyNote.content.slice(0, 28)}`
+          : formatTime(sec);
+        previewEl.style.left = `${clampedPct}%`;
+        previewEl.classList.add('is-visible');
+      };
+
       const seekFromEvent = (clientX) => {
         const rect = scrubber.getBoundingClientRect();
-        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
         if (Number.isFinite(video.duration) && video.duration > 0) {
           video.currentTime = ratio * video.duration;
           updatePlayerTimeUI();
+          updatePreviewAt(clientX);
         }
+      };
+
+      const stopDragging = () => {
+        if (!dragging) return;
+        dragging = false;
+        scrubber.classList.remove('is-scrubbing');
+        previewEl?.classList.remove('is-visible');
       };
 
       scrubber.addEventListener('pointerdown', (e) => {
         if (e.target.closest('.note-marker')) return;
+        e.stopPropagation();
         dragging = true;
+        scrubber.classList.add('is-scrubbing');
         scrubber.setPointerCapture(e.pointerId);
         seekFromEvent(e.clientX);
+        bumpControlsVisibility();
       });
       scrubber.addEventListener('pointermove', (e) => {
-        if (dragging) seekFromEvent(e.clientX);
+        if (dragging) {
+          seekFromEvent(e.clientX);
+        } else if (e.pointerType === 'mouse') {
+          updatePreviewAt(e.clientX);
+        }
       });
-      scrubber.addEventListener('pointerup', () => {
-        dragging = false;
+      scrubber.addEventListener('pointerleave', () => {
+        if (!dragging) previewEl?.classList.remove('is-visible');
       });
+      scrubber.addEventListener('pointerup', stopDragging);
+      scrubber.addEventListener('pointercancel', stopDragging);
+      scrubber.addEventListener('lostpointercapture', stopDragging);
     }
 
     // Volume
@@ -1114,7 +1482,8 @@
       if (muteBtn) muteBtn.innerHTML = icon(video.muted || video.volume === 0 ? 'mute' : 'volume');
       if (volSlider) volSlider.value = video.muted ? '0' : String(video.volume);
     };
-    muteBtn?.addEventListener('click', () => {
+    muteBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
       video.muted = !video.muted;
       state.muted = video.muted;
       savePref('sabia_muted', state.muted);
@@ -1139,26 +1508,45 @@
       document.querySelectorAll('.speed-pill').forEach((btn) => {
         btn.classList.toggle('is-active', Number(btn.getAttribute('data-speed')) === nextSpeed);
       });
-      const mob = document.getElementById('btn-speed-mobile');
-      if (mob) mob.textContent = `${nextSpeed}x`;
+      const mob = document.getElementById('btn-speed-menu');
+      if (mob) {
+        const span = mob.querySelector('span');
+        if (span) span.textContent = `${nextSpeed}x`;
+      }
     };
     document.querySelectorAll('.speed-pill').forEach((btn) => {
-      btn.addEventListener('click', () => setSpeed(Number(btn.getAttribute('data-speed'))));
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setSpeed(Number(btn.getAttribute('data-speed')));
+      });
     });
-    document.getElementById('btn-speed-mobile')?.addEventListener('click', () => {
-      const idx = SPEEDS.indexOf(state.speed);
-      setSpeed(SPEEDS[(idx + 1) % SPEEDS.length]);
+    document.getElementById('btn-speed-menu')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.openPlayerMenu = state.openPlayerMenu === 'speed' ? null : 'speed';
+      renderPlayerPopover();
+      bumpControlsVisibility();
     });
 
-    // CC toggle
-    document.getElementById('btn-cc-toggle')?.addEventListener('click', (e) => {
-      state.subtitlesEnabled = !state.subtitlesEnabled;
-      syncTracksVisibility();
-      e.currentTarget.classList.toggle('is-active', state.subtitlesEnabled);
-    });
+    // CC toggle / multi-track selector
+    const handleCcTrigger = (e) => {
+      e.stopPropagation();
+      if (lesson.subtitles.length <= 1) {
+        state.activeSubtitleIndex = state.activeSubtitleIndex === -1 ? 0 : -1;
+        syncTracksVisibility();
+        closePlayerMenu();
+      } else {
+        state.openPlayerMenu = state.openPlayerMenu === 'cc' ? null : 'cc';
+        renderPlayerPopover();
+      }
+      bumpControlsVisibility();
+    };
+    document.getElementById('btn-cc-menu-mobile')?.addEventListener('click', handleCcTrigger);
+    document.getElementById('btn-cc-menu-desktop')?.addEventListener('click', handleCcTrigger);
 
     // Fullscreen
-    document.getElementById('btn-fullscreen')?.addEventListener('click', () => {
+    document.getElementById('btn-fullscreen')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closePlayerMenu();
       if (document.fullscreenElement) {
         document.exitFullscreen().catch(() => undefined);
       } else {
@@ -1239,6 +1627,9 @@
 
     state.lastSavedAtMs = Date.now();
     state.lastSavedPos = pos;
+    if (!useKeepalive) {
+      setSyncStatus('saving', 'Salvando...');
+    }
 
     const payload = JSON.stringify({
       lesson_id: meta.id,
@@ -1256,9 +1647,17 @@
       if (res.ok && !useKeepalive) {
         const data = await res.json();
         syncLocalCourseSummary(meta.id, data.progress, data.course_summary);
+        setSyncStatus('saved', 'Sincronizado');
+      } else if (!res.ok && !useKeepalive) {
+        setSyncStatus('error', 'Erro ao salvar');
       }
     } catch {
-      // ignore transient network errors on background sync
+      if (!useKeepalive) {
+        setSyncStatus(
+          navigator.onLine ? 'error' : 'offline',
+          navigator.onLine ? 'Sem conexão' : 'Offline'
+        );
+      }
     }
   }
 
@@ -1288,9 +1687,22 @@
       fill.classList.toggle('is-done', courseSummary.progress_percent === 100);
     }
 
+    const mobileProg = document.getElementById('mobile-course-progress');
+    if (mobileProg) {
+      mobileProg.querySelector('.mono').textContent = `${courseSummary.progress_percent}%`;
+      const fill = mobileProg.querySelector('.progress-fill');
+      fill.style.width = `${courseSummary.progress_percent}%`;
+      fill.classList.toggle('is-done', courseSummary.progress_percent === 100);
+    }
+
     const sub = document.getElementById('subbar-completion');
     if (sub) {
       sub.textContent = `${courseSummary.completed_lessons}/${courseSummary.lesson_count} concluídas (${courseSummary.progress_percent}%)`;
+    }
+
+    const drawerBadge = document.querySelector('#btn-open-drawer-bar .pill');
+    if (drawerBadge) {
+      drawerBadge.textContent = `${courseSummary.completed_lessons}/${courseSummary.lesson_count}`;
     }
   }
 
@@ -1298,6 +1710,12 @@
     const lesson = getActiveLesson();
     const video = document.getElementById('lesson-video');
     if (!lesson) return;
+
+    const btnPrimary = document.getElementById('btn-complete-and-next');
+    const btnToggle = document.getElementById('btn-toggle-complete');
+    if (btnPrimary) btnPrimary.disabled = true;
+    if (btnToggle) btnToggle.disabled = true;
+    setSyncStatus('saving', 'Salvando...');
 
     const targetCompleted = goToNext ? true : !lesson.completed;
     try {
@@ -1312,6 +1730,7 @@
         },
       });
 
+      setSyncStatus('saved', 'Sincronizado');
       syncLocalCourseSummary(lesson.id, resp.progress, resp.course_summary);
 
       if (goToNext && resp.next_lesson_id) {
@@ -1335,9 +1754,13 @@
         metaCard.innerHTML = renderLessonMetaInner(updated, getActiveLessonPositionIndex());
         bindLessonMetaButtons();
       }
-      renderSyllabusSidebar();
-      if (state.drawerOpen) renderMobileDrawer();
+      updateSyllabusModules(document.getElementById('desktop-syllabus-container'));
+      if (state.drawerOpen) {
+        updateSyllabusModules(document.getElementById('drawer-root'));
+      }
     } catch (err) {
+      if (btnPrimary) btnPrimary.disabled = false;
+      if (btnToggle) btnToggle.disabled = false;
       showToast(err.message, 'error');
     }
   }
@@ -1350,6 +1773,7 @@
     state.route = parseRoute();
     state.activeLessonId = lessonId;
     const lesson = getActiveLesson();
+    state.activeSubtitleIndex = resolveDefaultSubtitleIndex(lesson);
     if (lesson) state.expandedModules.add(lesson.module_id);
     state.editingNoteId = null;
     await loadNotesForActiveLesson();
@@ -1361,10 +1785,12 @@
     const lesson = getActiveLesson();
     if (!panel || !lesson) return;
 
-    document.getElementById('tab-btn-notes')?.classList.toggle('is-active', state.activeTab === 'notes');
-    document
-      .getElementById('tab-btn-materials')
-      ?.classList.toggle('is-active', state.activeTab === 'materials');
+    const btnNotes = document.getElementById('tab-btn-notes');
+    const btnMats = document.getElementById('tab-btn-materials');
+    btnNotes?.classList.toggle('is-active', state.activeTab === 'notes');
+    btnNotes?.setAttribute('aria-selected', String(state.activeTab === 'notes'));
+    btnMats?.classList.toggle('is-active', state.activeTab === 'materials');
+    btnMats?.setAttribute('aria-selected', String(state.activeTab === 'materials'));
 
     const countBadge = document.getElementById('notes-count-badge');
     if (countBadge) countBadge.textContent = String(state.notes.length);
@@ -1383,7 +1809,7 @@
       state.notes.length === 0
         ? `
           <div style="padding: 20px; text-align: center; color: var(--on-surface-variant); background: var(--surface-low); border-radius: var(--radius-md); border: var(--hairline-soft);">
-            Nenhuma anotação criada nesta aula ainda. Pressione <kbd class="mono" style="background:var(--surface-high);padding:2px 6px;border-radius:4px;">N</kbd> para anotar no minuto atual.
+            Nenhuma anotação criada nesta aula ainda. Use o campo acima ou pressione <kbd class="mono" style="background:var(--surface-high);padding:2px 6px;border-radius:4px;">N</kbd>.
           </div>
         `
         : state.notes
@@ -1392,11 +1818,25 @@
                 return `
                   <article class="note-card is-current" data-note-id="${note.id}">
                     <div class="note-card-head">
-                      <span class="timestamp-chip">${formatTime(note.timestamp_seconds)}</span>
-                      <span style="font-size: 0.76rem; color: var(--on-surface-variant);">Editando anotação</span>
+                      <div class="note-edit-row">
+                        <label for="edit-note-timestamp" style="font-size: 0.76rem; color: var(--on-surface-variant);">Tempo:</label>
+                        <input
+                          type="text"
+                          id="edit-note-timestamp"
+                          class="note-ts-input"
+                          value="${esc(formatTime(note.timestamp_seconds))}"
+                          placeholder="04:18"
+                          aria-label="Timestamp da anotação (MM:SS ou segundos)"
+                        />
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-edit-capture-time" title="Capturar tempo atual do vídeo">
+                          ${icon('clock', 'icon-sm')}
+                          <span>Tempo atual</span>
+                        </button>
+                      </div>
+                      <span style="font-size: 0.74rem; color: var(--on-surface-variant);">Editando</span>
                     </div>
                     <textarea class="note-textarea" id="edit-note-textarea" rows="3">${esc(note.content)}</textarea>
-                    <div style="display: flex; gap: 8px; justify-content: flex-end;">
+                    <div style="display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap;">
                       <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-edit">Cancelar</button>
                       <button type="button" class="btn btn-primary btn-sm" id="btn-save-edit" data-id="${note.id}">Salvar alterações</button>
                     </div>
@@ -1453,7 +1893,7 @@
                   <span>Exportar .MD</span>
                 </button>
               ` : ''}
-              <button type="submit" class="btn btn-primary btn-sm">
+              <button type="submit" class="btn btn-primary btn-sm" id="btn-submit-note">
                 <span>Salvar anotação</span>
               </button>
             </div>
@@ -1490,12 +1930,19 @@
       e.preventDefault();
       const lesson = getActiveLesson();
       const input = document.getElementById('new-note-content');
+      const submitBtn = document.getElementById('btn-submit-note');
       if (!lesson || !input) return;
       const content = input.value.trim();
       if (!content) {
         input.focus();
         return;
       }
+
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.innerHTML = '<span>Salvando...</span>';
+      }
+      setSyncStatus('saving', 'Salvando nota...');
 
       try {
         const created = await api(`/lessons/${encodeURIComponent(lesson.id)}/notes`, {
@@ -1509,11 +1956,17 @@
         state.notes.sort((a, b) => a.timestamp_seconds - b.timestamp_seconds || a.id - b.id);
         state.noteTimestampLocked = false;
         lesson.notes_count = state.notes.length;
+        setSyncStatus('saved', 'Sincronizado');
         renderTabPanel();
         renderScrubberNoteMarkers();
-        renderSyllabusSidebar();
+        updateSyllabusModules(document.getElementById('desktop-syllabus-container'));
+        if (state.drawerOpen) updateSyllabusModules(document.getElementById('drawer-root'));
         showToast('Anotação salva.', 'success');
       } catch (err) {
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.innerHTML = '<span>Salvar anotação</span>';
+        }
         showToast(err.message, 'error');
       }
     });
@@ -1534,31 +1987,62 @@
       });
     });
 
+    document.getElementById('btn-edit-capture-time')?.addEventListener('click', () => {
+      const video = document.getElementById('lesson-video');
+      const tsInput = document.getElementById('edit-note-timestamp');
+      if (tsInput) {
+        tsInput.value = formatTime(video ? video.currentTime || 0 : 0);
+      }
+    });
+
     document.getElementById('btn-cancel-edit')?.addEventListener('click', () => {
       state.editingNoteId = null;
       renderTabPanel();
     });
 
     document.getElementById('btn-save-edit')?.addEventListener('click', async (e) => {
-      const id = Number(e.currentTarget.getAttribute('data-id'));
+      const saveBtn = e.currentTarget;
+      const id = Number(saveBtn.getAttribute('data-id'));
       const editArea = document.getElementById('edit-note-textarea');
+      const tsInput = document.getElementById('edit-note-timestamp');
       if (!editArea) return;
+
       const content = editArea.value.trim();
       if (!content) {
         editArea.focus();
         return;
       }
+
+      const parsedTs = tsInput ? parseTimeInput(tsInput.value) : null;
+      if (tsInput && parsedTs === null) {
+        showToast('Formato de tempo inválido. Use MM:SS, HH:MM:SS ou segundos.', 'error');
+        tsInput.focus();
+        return;
+      }
+
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Salvando...';
+      setSyncStatus('saving', 'Salvando...');
+
       try {
         const updated = await api(`/notes/${id}`, {
           method: 'PUT',
-          body: { content },
+          body: {
+            content,
+            ...(parsedTs !== null ? { timestamp_seconds: parsedTs } : {}),
+          },
         });
-        state.notes = state.notes.map((n) => (n.id === id ? updated : n));
+        state.notes = state.notes
+          .map((n) => (n.id === id ? updated : n))
+          .sort((a, b) => a.timestamp_seconds - b.timestamp_seconds || a.id - b.id);
         state.editingNoteId = null;
+        setSyncStatus('saved', 'Sincronizado');
         renderTabPanel();
         renderScrubberNoteMarkers();
         showToast('Anotação atualizada.', 'success');
       } catch (err) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Salvar alterações';
         showToast(err.message, 'error');
       }
     });
@@ -1566,16 +2050,21 @@
     document.querySelectorAll('[data-delete-note]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const id = Number(btn.getAttribute('data-delete-note'));
+        btn.disabled = true;
+        setSyncStatus('saving', 'Removendo...');
         try {
           await api(`/notes/${id}`, { method: 'DELETE' });
           state.notes = state.notes.filter((n) => n.id !== id);
           const lesson = getActiveLesson();
           if (lesson) lesson.notes_count = state.notes.length;
+          setSyncStatus('saved', 'Sincronizado');
           renderTabPanel();
           renderScrubberNoteMarkers();
-          renderSyllabusSidebar();
+          updateSyllabusModules(document.getElementById('desktop-syllabus-container'));
+          if (state.drawerOpen) updateSyllabusModules(document.getElementById('drawer-root'));
           showToast('Anotação removida.', 'success');
         } catch (err) {
+          btn.disabled = false;
           showToast(err.message, 'error');
         }
       });
@@ -1647,7 +2136,7 @@
                 ${icon('eye', 'icon-sm')}
                 <span>Visualizar PDF</span>
               </button>
-              <a href="${esc(mat.download_url)}" class="btn btn-primary btn-sm" download="${esc(mat.filename)}" title="Baixar PDF">
+              <a href="${esc(mat.download_url)}" class="btn btn-primary btn-sm" download="${esc(mat.filename)}" title="Baixar PDF" aria-label="Baixar ${esc(mat.filename)}">
                 ${icon('download', 'icon-sm')}
               </a>
             </div>
@@ -1671,7 +2160,34 @@
     });
   }
 
-  function buildSyllabusInnerHtml() {
+  function buildSyllabusShellHtml() {
+    const course = state.course;
+    if (!course) return '';
+
+    return `
+      <div class="syllabus-head">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
+          <h2 style="margin: 0; font-family: var(--font-display); font-size: 1.05rem;">Ementa do Curso</h2>
+          <span class="mono" style="font-size: 0.75rem; color: var(--on-surface-variant);">${course.lesson_count} aulas</span>
+        </div>
+        <div class="search-box">
+          <span class="search-icon">${icon('search', 'icon-sm')}</span>
+          <input
+            type="search"
+            class="search-input syllabus-filter-input"
+            style="min-height: 40px; padding-right: 54px; font-size: 0.85rem;"
+            value="${esc(state.syllabusSearch)}"
+            placeholder="Filtrar aulas e módulos..."
+            autocomplete="off"
+          />
+          <span class="kbd-hint">Ctrl+K</span>
+        </div>
+      </div>
+      <div class="syllabus-modules syllabus-modules-host"></div>
+    `;
+  }
+
+  function buildSyllabusModulesHtml() {
     const course = state.course;
     if (!course) return '';
 
@@ -1742,40 +2258,29 @@
       })
       .join('');
 
-    return `
-      <div class="syllabus-head">
-        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-          <h2 style="margin: 0; font-family: var(--font-display); font-size: 1.05rem;">Ementa do Curso</h2>
-          <span class="mono" style="font-size: 0.75rem; color: var(--on-surface-variant);">${course.lesson_count} aulas</span>
-        </div>
-        <div class="search-box">
-          <span class="search-icon">${icon('search', 'icon-sm')}</span>
-          <input
-            type="search"
-            class="search-input syllabus-filter-input"
-            style="min-height: 38px; padding-right: 54px; font-size: 0.84rem;"
-            value="${esc(state.syllabusSearch)}"
-            placeholder="Filtrar aulas e módulos..."
-          />
-          <span class="kbd-hint">Ctrl+K</span>
-        </div>
-      </div>
-      <div class="syllabus-modules">
-        ${modulesHtml || '<p style="padding: 12px; color: var(--on-surface-variant);">Nenhuma aula encontrada.</p>'}
-      </div>
-    `;
+    return modulesHtml || '<p style="padding: 12px; color: var(--on-surface-variant);">Nenhuma aula encontrada.</p>';
+  }
+
+  function updateSyllabusModules(container) {
+    if (!container) return;
+    const host = container.querySelector('.syllabus-modules-host');
+    if (!host) return;
+    host.innerHTML = buildSyllabusModulesHtml();
+    bindSyllabusListEvents(host);
   }
 
   function renderSyllabusSidebar() {
     const el = document.getElementById('desktop-syllabus-container');
     if (!el) return;
-    el.innerHTML = `<div class="syllabus-card">${buildSyllabusInnerHtml()}</div>`;
-    bindSyllabusEvents(el);
+    el.innerHTML = `<div class="syllabus-card">${buildSyllabusShellHtml()}</div>`;
+    bindSyllabusHeadEvents(el);
+    updateSyllabusModules(el);
   }
 
   function renderMobileDrawer() {
     const root = document.getElementById('drawer-root');
     if (!root) return;
+    updateBodyScrollLock();
     if (!state.drawerOpen) {
       root.innerHTML = '';
       return;
@@ -1784,13 +2289,15 @@
     root.innerHTML = `
       <div class="drawer-backdrop" id="drawer-backdrop">
         <div class="drawer-sheet" role="dialog" aria-modal="true" aria-label="Ementa do Curso">
-          <div style="padding: 10px 16px 0; display: flex; justify-content: flex-end;">
+          <div class="drawer-top">
+            <span style="width: 44px;"></span>
+            <div class="drawer-handle" aria-hidden="true"></div>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-close-drawer">
               ${icon('close', 'icon-sm')}
               <span>Fechar</span>
             </button>
           </div>
-          ${buildSyllabusInnerHtml()}
+          ${buildSyllabusShellHtml()}
         </div>
       </div>
     `;
@@ -1805,24 +2312,26 @@
         renderMobileDrawer();
       }
     });
-    bindSyllabusEvents(root);
+    bindSyllabusHeadEvents(root);
+    updateSyllabusModules(root);
   }
 
-  function bindSyllabusEvents(container) {
+  function bindSyllabusHeadEvents(container) {
     const input = container.querySelector('.syllabus-filter-input');
     input?.addEventListener('input', (e) => {
-      const pos = e.target.selectionStart;
       state.syllabusSearch = e.target.value;
-      renderSyllabusSidebar();
-      if (state.drawerOpen) renderMobileDrawer();
-      const target = container.querySelector('.syllabus-filter-input');
-      if (target) {
-        target.focus();
-        target.setSelectionRange(pos, pos);
+      document.querySelectorAll('.syllabus-filter-input').forEach((other) => {
+        if (other !== e.target) other.value = state.syllabusSearch;
+      });
+      updateSyllabusModules(document.getElementById('desktop-syllabus-container'));
+      if (state.drawerOpen) {
+        updateSyllabusModules(document.getElementById('drawer-root'));
       }
     });
+  }
 
-    container.querySelectorAll('[data-toggle-module]').forEach((btn) => {
+  function bindSyllabusListEvents(host) {
+    host.querySelectorAll('[data-toggle-module]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const modId = btn.getAttribute('data-toggle-module');
         if (state.expandedModules.has(modId)) {
@@ -1830,12 +2339,14 @@
         } else {
           state.expandedModules.add(modId);
         }
-        renderSyllabusSidebar();
-        if (state.drawerOpen) renderMobileDrawer();
+        updateSyllabusModules(document.getElementById('desktop-syllabus-container'));
+        if (state.drawerOpen) {
+          updateSyllabusModules(document.getElementById('drawer-root'));
+        }
       });
     });
 
-    container.querySelectorAll('[data-select-lesson]').forEach((btn) => {
+    host.querySelectorAll('[data-select-lesson]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const lessonId = btn.getAttribute('data-select-lesson');
         state.drawerOpen = false;
@@ -1856,7 +2367,7 @@
       renderMobileDrawer();
     };
     document.getElementById('btn-open-drawer-top')?.addEventListener('click', openDrawer);
-    document.getElementById('tab-btn-drawer')?.addEventListener('click', openDrawer);
+    document.getElementById('btn-open-drawer-bar')?.addEventListener('click', openDrawer);
 
     document.getElementById('tab-btn-notes')?.addEventListener('click', () => {
       state.activeTab = 'notes';
@@ -1896,19 +2407,25 @@
   function openPdfModal(viewUrl, title, downloadUrl) {
     const root = document.getElementById('modal-root');
     if (!root) return;
+    state.modalOpen = true;
+    updateBodyScrollLock();
+
     root.innerHTML = `
       <div class="modal-backdrop" id="active-modal-backdrop">
         <div class="modal-card" role="dialog" aria-modal="true" aria-label="${esc(title)}">
           <div class="modal-head">
-            <strong class="truncate">${esc(title)}</strong>
-            <div style="display: flex; align-items: center; gap: 8px;">
+            <strong class="truncate" style="min-width: 0; flex: 1 1 180px;">${esc(title)}</strong>
+            <div class="modal-head-actions">
               <a href="${esc(viewUrl)}" target="_blank" rel="noopener" class="btn btn-secondary btn-sm">Abrir em nova aba</a>
               <a href="${esc(downloadUrl)}" class="btn btn-primary btn-sm" download="${esc(title)}">Baixar</a>
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-close">${icon('close', 'icon-sm')}</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-close" aria-label="Fechar visualizador">${icon('close', 'icon-sm')}</button>
             </div>
           </div>
-          <div class="modal-body" style="padding: 10px;">
+          <div class="modal-body modal-body-pdf">
             <iframe class="pdf-frame" src="${esc(viewUrl)}" title="${esc(title)}"></iframe>
+            <p class="pdf-mobile-hint">
+              Se o navegador móvel não exibir o PDF embutido, toque em <strong>Abrir em nova aba</strong> ou <strong>Baixar</strong>.
+            </p>
           </div>
         </div>
       </div>
@@ -1919,6 +2436,9 @@
   function openShortcutsModal() {
     const root = document.getElementById('modal-root');
     if (!root) return;
+    state.modalOpen = true;
+    updateBodyScrollLock();
+
     const rows = [
       ['Espaço', 'Reproduzir ou pausar vídeo'],
       ['← / →', 'Voltar ou avançar 5 segundos'],
@@ -1934,9 +2454,9 @@
         <div class="modal-card modal-card-sm" role="dialog" aria-modal="true" aria-label="Atalhos de teclado">
           <div class="modal-head">
             <strong>Atalhos de Teclado</strong>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-close">${icon('close', 'icon-sm')}</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-modal-close" aria-label="Fechar">${icon('close', 'icon-sm')}</button>
           </div>
-          <div class="modal-body" style="display: flex; flex-direction: column; gap: 10px;">
+          <div class="modal-body">
             ${rows
               .map(
                 ([k, desc]) => `
@@ -1962,6 +2482,8 @@
   }
 
   function closeModal() {
+    state.modalOpen = false;
+    updateBodyScrollLock();
     const root = document.getElementById('modal-root');
     if (root) root.innerHTML = '';
   }
@@ -1973,12 +2495,19 @@
       e.preventDefault();
       const target =
         document.getElementById('library-search-input') ||
-        document.querySelector('.syllabus-filter-input');
+        (state.drawerOpen
+          ? document.querySelector('#drawer-root .syllabus-filter-input')
+          : document.querySelector('#desktop-syllabus-container .syllabus-filter-input'));
       target?.focus();
       return;
     }
 
     if (e.key === 'Escape') {
+      if (state.openPlayerMenu) {
+        state.openPlayerMenu = null;
+        const host = document.getElementById('player-popover-host');
+        if (host) host.innerHTML = '';
+      }
       closeModal();
       if (state.drawerOpen) {
         state.drawerOpen = false;
@@ -2033,6 +2562,15 @@
     }
   });
 
+  window.addEventListener('resize', updateFilterStripFades);
+  window.addEventListener('online', () => {
+    setSyncStatus('saved', 'Sincronizado');
+    showToast('Conexão restabelecida.', 'success');
+  });
+  window.addEventListener('offline', () => {
+    setSyncStatus('offline', 'Offline');
+    showToast('Sem conexão com o servidor. Verifique sua rede ou Tailscale.', 'error');
+  });
   window.addEventListener('popstate', handleRouteChange);
   window.addEventListener('pagehide', () => flushVideoProgress(true));
   document.addEventListener('visibilitychange', () => {
