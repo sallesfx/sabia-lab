@@ -916,9 +916,28 @@ button {
   user-select: none;
 }
 
-.player-shell:fullscreen {
+.player-shell:fullscreen,
+.player-shell:-webkit-full-screen {
+  width: 100vw;
+  height: 100vh;
+  aspect-ratio: auto;
   border-radius: 0;
   border: 0;
+  background: #040814;
+}
+
+.player-shell:fullscreen .player-top-hud,
+.player-shell:-webkit-full-screen .player-top-hud {
+  padding-top: max(12px, env(safe-area-inset-top, 12px));
+  padding-left: max(14px, env(safe-area-inset-left, 14px));
+  padding-right: max(14px, env(safe-area-inset-right, 14px));
+}
+
+.player-shell:fullscreen .player-controls,
+.player-shell:-webkit-full-screen .player-controls {
+  padding-bottom: max(12px, env(safe-area-inset-bottom, 12px));
+  padding-left: max(14px, env(safe-area-inset-left, 14px));
+  padding-right: max(14px, env(safe-area-inset-right, 14px));
 }
 
 .player-video {
@@ -1057,18 +1076,21 @@ button {
   z-index: 4;
 }
 
-.player-shell.is-playing:not(:hover):not(:focus-within):not(.show-controls) .player-top-hud,
-.player-shell.is-playing:not(:hover):not(:focus-within):not(.show-controls) .player-controls,
-.player-shell.is-playing:not(:hover):not(:focus-within):not(.show-controls) .player-center-btn {
+.player-shell.is-playing:not(.show-controls) .player-top-hud,
+.player-shell.is-playing:not(.show-controls) .player-controls,
+.player-shell.is-playing:not(.show-controls) .player-center-btn {
   opacity: 0;
   pointer-events: none;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .player-shell.is-playing:not(.is-paused) .player-center-btn {
-    opacity: 0;
-    pointer-events: none;
-  }
+.player-shell.is-playing .player-center-btn {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.player-shell.is-playing.is-touch-hud.show-controls .player-center-btn {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .scrubber-wrap {
@@ -1257,10 +1279,15 @@ button {
 /* Player Floating Popover (Speed & Multi-Track CC) */
 .player-popover {
   position: absolute;
-  top: 56px;
-  right: 10px;
-  min-width: 156px;
-  max-width: 240px;
+  top: 54px;
+  right: 8px;
+  left: auto;
+  min-width: 164px;
+  max-width: calc(100% - 16px);
+  max-height: calc(100% - 62px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   background: rgba(19, 27, 46, 0.96);
   backdrop-filter: blur(12px);
   border: var(--hairline);
@@ -1271,6 +1298,41 @@ button {
   flex-direction: column;
   gap: 4px;
   z-index: 12;
+}
+
+.player-popover-speed {
+  width: min(312px, calc(100% - 16px));
+}
+
+.player-popover-speed-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px;
+}
+
+.player-popover-speed-pill {
+  min-height: 40px;
+  min-width: 52px;
+  flex: 1 1 52px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-high);
+  border: var(--hairline-soft);
+  color: var(--on-surface);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.player-popover-speed-pill.is-active {
+  background: var(--primary-container);
+  color: #0b1326;
+  border-color: transparent;
+  font-weight: 700;
 }
 
 .player-popover-title {
@@ -1693,12 +1755,11 @@ button {
 }
 
 .syllabus-modules {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: block;
   padding: 12px;
   max-height: calc(100vh - 220px);
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .module-box {
@@ -1706,6 +1767,11 @@ button {
   background: var(--surface-low);
   border: var(--hairline-soft);
   overflow: hidden;
+  flex-shrink: 0;
+}
+
+.module-box + .module-box {
+  margin-top: 8px;
 }
 
 .module-toggle {
@@ -1718,6 +1784,7 @@ button {
   gap: 10px;
   text-align: left;
   transition: background-color 0.15s ease;
+  flex-shrink: 0;
 }
 
 .module-toggle:hover {
@@ -1742,6 +1809,7 @@ button {
   text-align: left;
   border-bottom: 1px solid rgba(51, 65, 85, 0.25);
   transition: background-color 0.15s ease;
+  flex-shrink: 0;
 }
 
 .lesson-row:last-child {
@@ -1836,6 +1904,7 @@ button {
   overflow-y: auto;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+  padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px));
 }
 
 .desktop-sidebar {
