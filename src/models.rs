@@ -85,6 +85,7 @@ pub struct LibraryResponse {
     pub courses_dir: String,
     pub courses_dir_exists: bool,
     pub scanned_at: String,
+    pub transcode_enabled: bool,
     pub stats: LibraryStats,
     pub continue_watching: Option<ContinueWatching>,
     pub courses: Vec<CourseSummary>,
@@ -158,8 +159,16 @@ pub struct CourseDetail {
     pub total_size_bytes: u64,
     pub active_lesson_id: Option<String>,
     pub last_activity_at: Option<String>,
+    pub transcode_enabled: bool,
     pub modules: Vec<ModuleView>,
     pub course_materials: Vec<MaterialView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaInfo {
+    pub duration_seconds: f64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -262,6 +271,7 @@ pub struct HealthResponse {
     pub version: &'static str,
     pub courses_dir: String,
     pub courses_dir_exists: bool,
+    pub transcode_enabled: bool,
     pub courses_count: usize,
     pub lessons_count: usize,
     pub scanned_at: String,

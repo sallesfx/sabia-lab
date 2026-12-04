@@ -84,10 +84,12 @@ cargo test
 
 | Variável          | Padrão         | Descrição                                                   |
 | ----------------- | -------------- | ----------------------------------------------------------- |
-| `SABIA_BIND_ADDR` | `0.0.0.0:8080` | Endereço e porta TCP do servidor HTTP                       |
-| `COURSES_DIR`     | `/courses`     | Diretório raiz onde ficam as pastas dos cursos              |
-| `DATA_DIR`        | `/app/data`    | Diretório onde é salvo o arquivo `sabia-lab.db`             |
-| `WEB_DIR`         | `./web`        | Diretório com os arquivos estáticos do frontend             |
+| `SABIA_BIND_ADDR` | `0.0.0.0:8080` | Endereço e porta TCP do servidor HTTP |
+| `COURSES_DIR` | `/courses` | Diretório raiz onde ficam as pastas dos cursos |
+| `DATA_DIR` | `/app/data` | Diretório onde é salvo `sabia-lab.db` e `transcode_cache/` |
+| `WEB_DIR` | `./web` | Diretório com os arquivos estáticos do frontend |
+| `SABIA_TRANSCODE_CACHE_MB` | `1024` | Limite LRU em MB para cache de áudio M4A e segmentos HLS |
+| `SABIA_TRANSCODE_THREADS` | `2` | Threads por processo `ffmpeg` (`1..=8`) para controle térmico |
 
 ---
 
@@ -104,9 +106,16 @@ cargo test
 - `GET /api/courses/:course_id/notes` — lista todas as anotações de um curso
 - `PUT /api/notes/:id` — atualiza conteúdo/timestamp de uma anotação
 - `DELETE /api/notes/:id` — remove uma anotação
-- `GET /api/stream/:lesson_id` — streaming de vídeo com suporte a `Range: bytes=...` (`206 Partial Content`)
-- `GET /api/subtitles/:subtitle_id` — serve legenda em formato `WEBVTT`
+- `GET /api/lessons/:lesson_id/media` — inspeciona duração e resolução reais via `ffprobe`
+- `GET /api/stream/:lesson_id` — streaming com `Range: bytes=...` (`Original`, `audio`) ou fMP4 sob demanda (`720p`, `480p`, `360p` com `?quality=` e `?start=`)
+- `GET /api/hls/:lesson_id/:quality/index.m3u8` — playlist HLS adaptativa sob demanda (iOS Safari)
+- `GET /api/hls/:lesson_id/:quality/:start_bucket/:segment` — segmento `.ts` da sessão HLS em cache
+- `GET /api/subtitles/:subtitle_id` — serve legenda em `WEBVTT` (suporta `?offset=` para streams transcodificados)
 - `GET /api/materials/:material_id` — serve PDF inline (ou `attachment` com `?download=1`)
+
+### Economia de dados móveis (4G/5G via Tailscale)
+
+Cada dispositivo salva suas próprias preferências no `localStorage` (`Original`, `720p`, `480p`, `360p` ou `Somente Áudio`), sem alterar a qualidade escolhida no desktop na fibra. Quando **Economia de Dados** está ativa, o player usa `preload="none"` para evitar downloads antecipados antes do play. Se `ffmpeg` não estiver disponível no ambiente local, a interface mantém automaticamente o streaming direto `Original` (zero uso de CPU).
 
 ---
 

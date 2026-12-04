@@ -2,6 +2,13 @@
   'use strict';
 
   const SPEEDS = [1, 1.25, 1.5, 1.75, 2];
+  const QUALITIES = [
+    { id: 'original', label: 'Original', shortLabel: 'Orig', desc: 'Sem recodificar (0% CPU)', est: 'Máx.' },
+    { id: '720p', label: '720p HD', shortLabel: '720p', desc: 'HD leve em Wi-Fi/5G', est: '~650 MB/h' },
+    { id: '480p', label: '480p Móvel', shortLabel: '480p', desc: 'Equilíbrio no 4G/5G', est: '~350 MB/h' },
+    { id: '360p', label: '360p Econômico', shortLabel: '360p', desc: 'Poupa dados móveis', est: '~180 MB/h' },
+    { id: 'audio', label: 'Somente Áudio', shortLabel: 'Áudio', desc: 'AAC 64k (com cache)', est: '~30 MB/h' },
+  ];
 
   const state = {
     route: { name: 'library', courseId: null, lessonId: null, tab: null },
@@ -23,6 +30,13 @@
     autoplay: loadBool('sabia_autoplay', true),
     volume: loadNumber('sabia_volume', 1),
     muted: loadBool('sabia_muted', false),
+    quality: loadQuality(),
+    dataSaver: loadBool('sabia_data_saver', false),
+    cellularHintDismissed: loadBool('sabia_cellular_hint_dismissed', false),
+    transcodeEnabled: false,
+    streamOffsetSeconds: 0,
+    knownDurationSeconds: 0,
+    seekVideoTo: null,
     activeSubtitleIndex: 0,
     openPlayerMenu: null,
 
@@ -66,6 +80,93 @@
     } catch {
       // ignore storage errors
     }
+  }
+
+  function loadQuality() {
+    try {
+      const raw = localStorage.getItem('sabia_quality');
+      return QUALITIES.some((q) => q.id === raw) ? raw : 'original';
+    } catch {
+      return 'original';
+    }
+  }
+
+  function getQualityMeta(id) {
+    return QUALITIES.find((q) => q.id === id) || QUALITIES[0];
+  }
+
+  function getEffectiveQuality() {
+    return state.transcodeEnabled ? state.quality : 'original';
+  }
+
+  function isOffsetStreamQuality(q) {
+    return q === '720p' || q === '480p' || q === '360p';
+  }
+
+  function isLikelyIosSafari() {
+    const ua = navigator.userAgent || '';
+    const isIos =
+      /iPad|iPhone|iPod/.test(ua) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    if (!isIos) return false;
+    const v = document.createElement('video');
+    return Boolean(v.canPlayType('application/vnd.apple.mpegurl'));
+  }
+
+  function isCellularConnection() {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (!conn) return false;
+    return (
+      conn.saveData === true ||
+      conn.type === 'cellular' ||
+      conn.effectiveType === '2g' ||
+      conn.effectiveType === '3g' ||
+      conn.effectiveType === 'slow-2g'
+    );
+  }
+
+  function buildStreamUrl(lessonId, quality, startSeconds = 0) {
+    const id = encodeURIComponent(lessonId);
+    if (!state.transcodeEnabled || quality === 'original') {
+      return `/api/stream/${id}`;
+    }
+    if (quality === 'audio') {
+      return `/api/stream/${id}?quality=audio`;
+    }
+    const start = Math.max(0, Number(startSeconds) || 0);
+    if (isLikelyIosSafari()) {
+      return `/api/hls/${id}/${encodeURIComponent(quality)}/index.m3u8?start=${Math.floor(start)}`;
+    }
+    return `/api/stream/${id}?quality=${encodeURIComponent(quality)}&start=${start.toFixed(2)}`;
+  }
+
+  function buildSubtitleUrl(baseUrl, offsetSeconds = 0) {
+    const offset = Math.max(0, Number(offsetSeconds) || 0);
+    if (offset <= 0.05) return baseUrl;
+    const sep = baseUrl.includes('?') ? '&' : '?';
+    return `${baseUrl}${sep}offset=${offset.toFixed(2)}`;
+  }
+
+  function getCurrentEffectiveTime(video) {
+    if (!video) return 0;
+    const raw = Number(video.currentTime) || 0;
+    return isOffsetStreamQuality(getEffectiveQuality())
+      ? state.streamOffsetSeconds + raw
+      : raw;
+  }
+
+  function getEffectiveDuration(video, lesson = null) {
+    const q = getEffectiveQuality();
+    const nativeDur = video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    if (!isOffsetStreamQuality(q) && nativeDur > 0) {
+      return nativeDur;
+    }
+    const known = Math.max(
+      Number(state.knownDurationSeconds) || 0,
+      Number(lesson?.duration_seconds) || 0
+    );
+    if (known > 0) return known;
+    return nativeDur > 0 ? state.streamOffsetSeconds + nativeDur : 0;
   }
 
   function esc(str) {
@@ -187,6 +288,9 @@
       skipBack: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>',
       skipFwd: '<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/>',
       eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8Z"/><circle cx="12" cy="12" r="3"/>',
+      sliders: '<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>',
+      headphones: '<path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/>',
+      signal: '<path d="M2 20h.01"/><path d="M7 20v-4"/><path d="M12 20v-8"/><path d="M17 20v-12"/>',
     };
     return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || ''}</svg>`;
   }
@@ -313,6 +417,7 @@
   async function loadLibrary() {
     try {
       state.library = await api('/library');
+      state.transcodeEnabled = Boolean(state.library?.transcode_enabled);
       setSyncStatus('saved', 'Sincronizado');
       renderLibrary();
     } catch (err) {
@@ -334,6 +439,7 @@
 
     try {
       state.library = await api('/rescan', { method: 'POST' });
+      state.transcodeEnabled = Boolean(state.library?.transcode_enabled);
       setSyncStatus('saved', 'Sincronizado');
       showToast('Biblioteca re-escaneada com sucesso.', 'success');
     } catch (err) {
@@ -349,6 +455,7 @@
     try {
       const course = await api(`/courses/${encodeURIComponent(courseId)}`);
       state.course = course;
+      state.transcodeEnabled = Boolean(course.transcode_enabled);
       document.title = `${course.title} — Sabiá-Lab`;
 
       const targetLesson =
@@ -660,11 +767,25 @@
               <span class="truncate" title="${esc(lib.courses_dir)}">${esc(lib.courses_dir)}</span>
             </div>
             <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <button type="button" class="data-saver-pill ${state.dataSaver ? 'is-on' : ''}" id="btn-data-saver-lib" title="Reduz consumo inicial ao evitar pré-carregamento dos vídeos">
+                ${icon('signal', 'icon-sm')}
+                <span>Economia: ${state.dataSaver ? 'Ativa' : 'Normal'}${state.transcodeEnabled && getEffectiveQuality() !== 'original' ? ` • ${getQualityMeta(getEffectiveQuality()).shortLabel}` : ''}</span>
+              </button>
               <span class="mono">${formatBytes(lib.stats.total_size_bytes)} • ${lib.stats.total_lessons} aulas</span>
               ${renderSyncPill()}
               <span style="color: var(--secondary);">Último scan ${esc(formatRelativeDate(lib.scanned_at) || 'agora')}</span>
             </div>
           </div>
+
+          ${state.transcodeEnabled && isCellularConnection() && getEffectiveQuality() === 'original' && !state.cellularHintDismissed ? `
+            <div class="cellular-banner" id="cellular-saver-banner">
+              <span>${icon('signal', 'icon-sm')} Conexão móvel detectada. Ative <strong>360p + Economia</strong> neste aparelho para poupar dados sem afetar seu computador.</span>
+              <div class="cellular-banner-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-enable-360p-banner">Usar 360p</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-dismiss-cellular-banner">Dispensar</button>
+              </div>
+            </div>
+          ` : ''}
         </section>
 
         <section style="display: flex; flex-direction: column; gap: 14px;">
@@ -827,6 +948,35 @@
   function bindLibraryStaticEvents() {
     document.getElementById('btn-rescan-top')?.addEventListener('click', triggerRescan);
 
+    document.getElementById('btn-data-saver-lib')?.addEventListener('click', () => {
+      state.dataSaver = !state.dataSaver;
+      savePref('sabia_data_saver', state.dataSaver);
+      showToast(
+        state.dataSaver
+          ? 'Economia de dados ativada neste aparelho (preload none).'
+          : 'Economia de dados desativada neste aparelho.',
+        'info'
+      );
+      renderLibrary();
+    });
+
+    document.getElementById('btn-enable-360p-banner')?.addEventListener('click', () => {
+      state.quality = '360p';
+      state.dataSaver = true;
+      state.cellularHintDismissed = true;
+      savePref('sabia_quality', '360p');
+      savePref('sabia_data_saver', true);
+      savePref('sabia_cellular_hint_dismissed', true);
+      showToast('Modo 360p Econômico ativado para este aparelho.', 'success');
+      renderLibrary();
+    });
+
+    document.getElementById('btn-dismiss-cellular-banner')?.addEventListener('click', () => {
+      state.cellularHintDismissed = true;
+      savePref('sabia_cellular_hint_dismissed', true);
+      document.getElementById('cellular-saver-banner')?.remove();
+    });
+
     const searchInput = document.getElementById('library-search-input');
     searchInput?.addEventListener('input', (e) => {
       state.librarySearch = e.target.value;
@@ -871,6 +1021,16 @@
       course_id: lesson.course_id,
       module_id: lesson.module_id,
     };
+    state.knownDurationSeconds = Number(lesson.duration_seconds) || 0;
+    const effectiveQuality = getEffectiveQuality();
+    const savedStart = Number(lesson.position_seconds) || 0;
+    const hasResumeOffset =
+      savedStart > 2 &&
+      (state.knownDurationSeconds === 0 || savedStart < state.knownDurationSeconds - 3);
+    state.streamOffsetSeconds = isOffsetStreamQuality(effectiveQuality) && hasResumeOffset
+      ? savedStart
+      : 0;
+    state.seekVideoTo = null;
     state.noteTimestamp = lesson.position_seconds || 0;
     state.noteTimestampLocked = false;
     state.lastSavedPos = lesson.position_seconds || 0;
@@ -968,10 +1128,13 @@
   }
 
   function renderPlayerMarkup(lesson) {
+    const effectiveQuality = getEffectiveQuality();
+    const qMeta = getQualityMeta(effectiveQuality);
+    const streamUrl = buildStreamUrl(lesson.id, effectiveQuality, state.streamOffsetSeconds);
     const tracks = lesson.subtitles
       .map(
         (sub, idx) =>
-          `<track kind="subtitles" src="${esc(sub.url)}" srclang="${esc(sub.lang)}" label="${esc(sub.label)}" ${idx === state.activeSubtitleIndex ? 'default' : ''} />`
+          `<track kind="subtitles" data-base-url="${esc(sub.url)}" src="${esc(buildSubtitleUrl(sub.url, state.streamOffsetSeconds))}" srclang="${esc(sub.lang)}" label="${esc(sub.label)}" ${idx === state.activeSubtitleIndex ? 'default' : ''} />`
       )
       .join('');
 
@@ -991,17 +1154,25 @@
         : 0;
 
     return `
-      <div class="player-shell is-paused show-controls" id="player-shell">
+      <div class="player-shell is-paused show-controls ${effectiveQuality === 'audio' ? 'is-audio-mode' : ''}" id="player-shell">
         <video
           id="lesson-video"
           class="player-video"
-          src="${esc(lesson.stream_url)}"
-          preload="metadata"
+          src="${esc(streamUrl)}"
+          preload="${state.dataSaver ? 'none' : 'metadata'}"
           playsinline
           crossorigin="anonymous"
         >
           ${tracks}
         </video>
+
+        <div class="player-audio-stage" id="player-audio-stage">
+          <div class="player-audio-icon">${icon('headphones', 'icon-lg')}</div>
+          <div class="player-audio-meta">
+            <div class="player-audio-title truncate">${esc(lesson.title)}</div>
+            <div class="player-audio-sub">Modo Somente Áudio • AAC 64k (~30 MB/h)</div>
+          </div>
+        </div>
 
         <div class="player-top-hud">
           <div class="player-badge">
@@ -1015,6 +1186,10 @@
                 <span>${esc(ccLabel)}</span>
               </button>
             ` : ''}
+            <button type="button" class="player-hud-btn ${effectiveQuality !== 'original' || state.dataSaver ? 'is-saver' : ''}" id="btn-quality-menu" aria-label="Qualidade e economia de dados">
+              ${icon(effectiveQuality === 'audio' ? 'headphones' : 'sliders', 'icon-sm')}
+              <span>${esc(state.transcodeEnabled ? qMeta.shortLabel : (state.dataSaver ? 'Eco' : 'Qual.'))}</span>
+            </button>
             <button type="button" class="player-hud-btn" id="btn-speed-menu" aria-label="Velocidade de reprodução">
               <span>${state.speed}x</span>
             </button>
@@ -1084,6 +1259,10 @@
                   <span class="mono" style="font-size: 0.72rem;">${esc(ccLabel)}</span>
                 </button>
               ` : ''}
+              <button type="button" class="ctrl-btn desktop-quality-btn ${effectiveQuality !== 'original' || state.dataSaver ? 'is-active' : ''}" id="btn-quality-menu-desktop" title="Qualidade e economia de dados" aria-label="Qualidade e economia de dados">
+                ${icon(effectiveQuality === 'audio' ? 'headphones' : 'sliders', 'icon-sm')}
+                <span class="mono" style="font-size: 0.72rem;">${esc(state.transcodeEnabled ? qMeta.shortLabel : (state.dataSaver ? 'Eco' : 'Orig'))}</span>
+              </button>
               <button type="button" class="ctrl-btn" id="btn-fullscreen" title="Tela cheia (F)" aria-label="Tela cheia">
                 ${icon('fullscreen')}
               </button>
@@ -1158,9 +1337,155 @@
     const video = document.getElementById('lesson-video');
     if (!shell || !video) return;
 
+    video.defaultPlaybackRate = state.speed;
     video.playbackRate = state.speed;
     video.volume = state.volume;
     video.muted = state.muted;
+
+    let initialResumePending = !isOffsetStreamQuality(getEffectiveQuality());
+    let pendingRestoreTime = null;
+    let isScrubbing = false;
+    let pendingScrubTarget = null;
+    let probingLessonId = null;
+
+    const ensureLessonMediaProbed = async () => {
+      if (!state.transcodeEnabled || state.knownDurationSeconds > 0 || probingLessonId === lesson.id) {
+        return;
+      }
+      probingLessonId = lesson.id;
+      try {
+        const info = await api(`/lessons/${encodeURIComponent(lesson.id)}/media`);
+        if (state.activeLessonId === lesson.id && Number(info?.duration_seconds) > 0) {
+          state.knownDurationSeconds = Number(info.duration_seconds);
+          const durEl = document.getElementById('time-duration');
+          if (durEl) durEl.textContent = formatTime(state.knownDurationSeconds);
+          updatePlayerTimeUI();
+          renderScrubberNoteMarkers();
+        }
+      } catch {
+        // Ignore probe failures and rely on native duration once available
+      }
+    };
+
+    if (isOffsetStreamQuality(getEffectiveQuality()) && state.knownDurationSeconds <= 0) {
+      ensureLessonMediaProbed();
+    }
+
+    const syncSubtitleTracksOffset = (offsetSeconds) => {
+      const tracks = video.querySelectorAll('track');
+      tracks.forEach((el) => {
+        const base = el.getAttribute('data-base-url');
+        if (!base) return;
+        const nextSrc = buildSubtitleUrl(base, offsetSeconds);
+        if (el.getAttribute('src') !== nextSrc) {
+          el.setAttribute('src', nextSrc);
+        }
+      });
+    };
+
+    const syncQualityButtonsUI = () => {
+      const q = getEffectiveQuality();
+      const qMeta = getQualityMeta(q);
+      const isSaverOrTranscoded = q !== 'original' || state.dataSaver;
+      shell.classList.toggle('is-audio-mode', q === 'audio');
+      video.preload = state.dataSaver ? 'none' : 'metadata';
+
+      const mob = document.getElementById('btn-quality-menu');
+      if (mob) {
+        mob.classList.toggle('is-saver', isSaverOrTranscoded);
+        mob.innerHTML = `${icon(q === 'audio' ? 'headphones' : 'sliders', 'icon-sm')}<span>${esc(state.transcodeEnabled ? qMeta.shortLabel : (state.dataSaver ? 'Eco' : 'Qual.'))}</span>`;
+      }
+      const desk = document.getElementById('btn-quality-menu-desktop');
+      if (desk) {
+        desk.classList.toggle('is-active', isSaverOrTranscoded);
+        desk.innerHTML = `${icon(q === 'audio' ? 'headphones' : 'sliders', 'icon-sm')}<span class="mono" style="font-size: 0.72rem;">${esc(state.transcodeEnabled ? qMeta.shortLabel : (state.dataSaver ? 'Eco' : 'Orig'))}</span>`;
+      }
+    };
+
+    const isTargetBufferedInCurrentStream = (localTarget) => {
+      if (localTarget < 0 || !video.buffered) return false;
+      for (let i = 0; i < video.buffered.length; i += 1) {
+        const start = video.buffered.start(i);
+        const end = video.buffered.end(i);
+        if (localTarget >= start && localTarget <= end - 0.15) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const seekToEffectiveTime = (targetSeconds, { autoPlay = false } = {}) => {
+      const dur = getEffectiveDuration(video, lesson);
+      const rawTarget = Math.max(0, Number(targetSeconds) || 0);
+      const clamped = dur > 0 ? Math.min(dur - 0.25, rawTarget) : rawTarget;
+      const q = getEffectiveQuality();
+
+      if (!isOffsetStreamQuality(q)) {
+        video.currentTime = clamped;
+        updatePlayerTimeUI();
+        if (autoPlay) video.play().catch(() => undefined);
+        return;
+      }
+
+      const localTarget = clamped - state.streamOffsetSeconds;
+      if (isTargetBufferedInCurrentStream(localTarget)) {
+        video.currentTime = localTarget;
+        updatePlayerTimeUI();
+        if (autoPlay) video.play().catch(() => undefined);
+        return;
+      }
+
+      initialResumePending = false;
+      pendingRestoreTime = null;
+      const shouldPlay = autoPlay || !video.paused;
+      state.streamOffsetSeconds = clamped;
+      syncSubtitleTracksOffset(clamped);
+      video.src = buildStreamUrl(lesson.id, q, clamped);
+      video.load();
+      updatePlayerTimeUI();
+      if (shouldPlay) {
+        video.play().catch(() => undefined);
+      }
+    };
+
+    state.seekVideoTo = seekToEffectiveTime;
+
+    const switchPlaybackQuality = (nextQuality) => {
+      if (!state.transcodeEnabled && nextQuality !== 'original') {
+        showToast('Transcodificação indisponível porque o ffmpeg não foi detectado no servidor.', 'error');
+        return;
+      }
+      const prevQuality = getEffectiveQuality();
+      if (prevQuality === nextQuality) return;
+
+      const currentPos = getCurrentEffectiveTime(video) || (Number(lesson.position_seconds) || 0);
+      const wasPlaying = !video.paused;
+
+      state.quality = nextQuality;
+      savePref('sabia_quality', nextQuality);
+      syncQualityButtonsUI();
+
+      initialResumePending = false;
+      if (isOffsetStreamQuality(nextQuality)) {
+        ensureLessonMediaProbed();
+        pendingRestoreTime = null;
+        state.streamOffsetSeconds = currentPos;
+        syncSubtitleTracksOffset(currentPos);
+        video.src = buildStreamUrl(lesson.id, nextQuality, currentPos);
+        video.load();
+        if (wasPlaying) video.play().catch(() => undefined);
+      } else {
+        state.streamOffsetSeconds = 0;
+        pendingRestoreTime = currentPos > 0.5 ? currentPos : null;
+        syncSubtitleTracksOffset(0);
+        video.src = buildStreamUrl(lesson.id, nextQuality, 0);
+        video.load();
+        if (wasPlaying) video.play().catch(() => undefined);
+      }
+
+      const meta = getQualityMeta(nextQuality);
+      showToast(`Qualidade alterada para ${meta.label}.`, 'info');
+    };
 
     const syncTracksVisibility = () => {
       const tracks = video.textTracks;
@@ -1215,6 +1540,62 @@
             bumpControlsVisibility(1800);
           });
         });
+      } else if (state.openPlayerMenu === 'quality') {
+        const effectiveQ = getEffectiveQuality();
+        host.innerHTML = `
+          <div class="player-popover player-popover-quality" role="menu" aria-label="Qualidade e economia de dados">
+            <div class="player-popover-title">Qualidade do Vídeo</div>
+            ${QUALITIES.map((q) => {
+              const disabled = !state.transcodeEnabled && q.id !== 'original';
+              const active = effectiveQ === q.id;
+              return `
+                <button
+                  type="button"
+                  class="player-quality-item ${active ? 'is-active' : ''}"
+                  data-pick-quality="${q.id}"
+                  ${disabled ? 'disabled' : ''}
+                  role="menuitemradio"
+                  aria-checked="${active}"
+                >
+                  <div class="player-quality-info">
+                    <span>${esc(q.label)}</span>
+                    <span class="player-quality-sub">${esc(disabled ? 'Requer ffmpeg no servidor' : q.desc)}</span>
+                  </div>
+                  <span class="player-quality-est">${esc(q.est)}</span>
+                </button>
+              `;
+            }).join('')}
+            <div class="player-popover-sep"></div>
+            <button type="button" class="player-saver-toggle ${state.dataSaver ? 'is-on' : ''}" id="btn-popover-data-saver" role="menuitemcheckbox" aria-checked="${state.dataSaver}">
+              <span>Economia de dados (sem pré-carregar)</span>
+              <span class="mono">${state.dataSaver ? 'ON' : 'OFF'}</span>
+            </button>
+          </div>
+        `;
+        host.querySelectorAll('[data-pick-quality]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const picked = btn.getAttribute('data-pick-quality');
+            state.openPlayerMenu = null;
+            renderPlayerPopover();
+            if (picked) switchPlaybackQuality(picked);
+            bumpControlsVisibility(1800);
+          });
+        });
+        host.querySelector('#btn-popover-data-saver')?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          state.dataSaver = !state.dataSaver;
+          savePref('sabia_data_saver', state.dataSaver);
+          syncQualityButtonsUI();
+          renderPlayerPopover();
+          showToast(
+            state.dataSaver
+              ? 'Economia de dados ativada (preload none).'
+              : 'Economia de dados desativada.',
+            'info'
+          );
+          bumpControlsVisibility(2200);
+        });
       } else if (state.openPlayerMenu === 'cc') {
         host.innerHTML = `
           <div class="player-popover" role="menu" aria-label="Selecionar legenda">
@@ -1267,20 +1648,32 @@
     };
 
     video.addEventListener('loadedmetadata', () => {
+      video.defaultPlaybackRate = state.speed;
+      video.playbackRate = state.speed;
       syncTracksVisibility();
-      const dur = Number(video.duration) || 0;
+      if (!isOffsetStreamQuality(getEffectiveQuality()) && Number.isFinite(video.duration) && video.duration > 0) {
+        state.knownDurationSeconds = video.duration;
+      }
+      const dur = getEffectiveDuration(video, lesson);
       const durEl = document.getElementById('time-duration');
       if (durEl && dur > 0) durEl.textContent = formatTime(dur);
 
-      const savedPos = Number(lesson.position_seconds) || 0;
-      if (savedPos > 2 && (dur === 0 || savedPos < dur - 3)) {
-        video.currentTime = savedPos;
+      if (pendingRestoreTime !== null) {
+        const restore = pendingRestoreTime;
+        pendingRestoreTime = null;
+        if (dur === 0 || restore < dur - 0.5) {
+          video.currentTime = restore;
+        }
+      } else if (initialResumePending) {
+        initialResumePending = false;
+        const savedPos = Number(lesson.position_seconds) || 0;
+        if (savedPos > 2 && (dur === 0 || savedPos < dur - 3)) {
+          video.currentTime = savedPos;
+        }
       }
       updatePlayerTimeUI();
       renderScrubberNoteMarkers();
     });
-
-    let isScrubbing = false;
 
     const hideControlsNow = () => {
       clearTimeout(state.controlsHideTimer);
@@ -1311,7 +1704,7 @@
     // Predictable pointer handling: mouse click toggles Play/Pause; touch single-tap toggles HUD, double-tap seeks/toggles.
     let lastTouchTapTime = 0;
     let singleTapTimer = null;
-    video.addEventListener('pointerup', (e) => {
+    const handleStagePointerUp = (e) => {
       if (state.openPlayerMenu) {
         closePlayerMenu();
         bumpControlsVisibility(1800);
@@ -1325,19 +1718,19 @@
 
       shell.classList.add('is-touch-hud');
       const now = Date.now();
-      const rect = video.getBoundingClientRect();
+      const rect = shell.getBoundingClientRect();
       const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
 
       if (now - lastTouchTapTime < 280) {
         clearTimeout(singleTapTimer);
         lastTouchTapTime = 0;
+        const cur = getCurrentEffectiveTime(video);
         if (relX < 0.33) {
-          video.currentTime = Math.max(0, video.currentTime - 10);
+          seekToEffectiveTime(Math.max(0, cur - 10));
           flashSeekFeedback('−10s');
           bumpControlsVisibility(1800);
         } else if (relX > 0.67) {
-          const max = Number.isFinite(video.duration) ? video.duration : video.currentTime + 10;
-          video.currentTime = Math.min(max, video.currentTime + 10);
+          seekToEffectiveTime(cur + 10);
           flashSeekFeedback('+10s');
           bumpControlsVisibility(1800);
         } else {
@@ -1355,7 +1748,9 @@
           }
         }, 240);
       }
-    });
+    };
+    video.addEventListener('pointerup', handleStagePointerUp);
+    document.getElementById('player-audio-stage')?.addEventListener('pointerup', handleStagePointerUp);
 
     shell.addEventListener('pointermove', (e) => {
       if (e.pointerType === 'mouse') {
@@ -1380,13 +1775,12 @@
 
     document.getElementById('btn-seek-back')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      video.currentTime = Math.max(0, video.currentTime - 10);
+      seekToEffectiveTime(Math.max(0, getCurrentEffectiveTime(video) - 10));
       bumpControlsVisibility(2000);
     });
     document.getElementById('btn-seek-fwd')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      const max = Number.isFinite(video.duration) ? video.duration : video.currentTime + 10;
-      video.currentTime = Math.min(max, video.currentTime + 10);
+      seekToEffectiveTime(getCurrentEffectiveTime(video) + 10);
       bumpControlsVisibility(2000);
     });
 
@@ -1423,16 +1817,17 @@
     video.addEventListener('progress', updateBufferedUI);
 
     video.addEventListener('timeupdate', () => {
-      updatePlayerTimeUI();
+      if (!isScrubbing) updatePlayerTimeUI();
+      const effectiveNow = getCurrentEffectiveTime(video);
       if (!state.noteTimestampLocked) {
         const textarea = document.getElementById('new-note-content');
         if (!textarea || textarea.value.trim() === '') {
-          state.noteTimestamp = video.currentTime || 0;
+          state.noteTimestamp = effectiveNow;
           const label = document.getElementById('composer-time-badge');
           if (label) label.textContent = formatTime(state.noteTimestamp);
         }
       }
-      highlightCurrentNotes(video.currentTime || 0);
+      highlightCurrentNotes(effectiveNow);
       if (Date.now() - state.lastSavedAtMs >= 5000) {
         flushVideoProgress(false);
       }
@@ -1447,12 +1842,13 @@
     const previewEl = document.getElementById('scrubber-preview');
     if (scrubber) {
       const updatePreviewAt = (clientX) => {
-        if (!previewEl || !Number.isFinite(video.duration) || video.duration <= 0) return;
+        const dur = getEffectiveDuration(video, lesson);
+        if (!previewEl || dur <= 0) return;
         const rect = scrubber.getBoundingClientRect();
         const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
-        const sec = ratio * video.duration;
+        const sec = ratio * dur;
         const clampedPct = Math.min(92, Math.max(8, ratio * 100));
-        const nearbyNote = state.notes.find((n) => Math.abs(n.timestamp_seconds - sec) <= Math.max(2.5, video.duration * 0.012));
+        const nearbyNote = state.notes.find((n) => Math.abs(n.timestamp_seconds - sec) <= Math.max(2.5, dur * 0.012));
         previewEl.textContent = nearbyNote
           ? `${formatTime(sec)} • ${nearbyNote.content.slice(0, 28)}`
           : formatTime(sec);
@@ -1460,14 +1856,30 @@
         previewEl.classList.add('is-visible');
       };
 
-      const seekFromEvent = (clientX) => {
+      const seekFromEvent = (clientX, commitOffsetSeek = false) => {
+        const dur = getEffectiveDuration(video, lesson);
+        if (dur <= 0) return;
         const rect = scrubber.getBoundingClientRect();
         const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)));
-        if (Number.isFinite(video.duration) && video.duration > 0) {
-          video.currentTime = ratio * video.duration;
+        const target = ratio * dur;
+        pendingScrubTarget = target;
+
+        if (!isOffsetStreamQuality(getEffectiveQuality())) {
+          video.currentTime = target;
           updatePlayerTimeUI();
-          updatePreviewAt(clientX);
+        } else {
+          const pct = ratio * 100;
+          const curEl = document.getElementById('time-current');
+          if (curEl) curEl.textContent = formatTime(target);
+          const fill = document.getElementById('scrubber-fill');
+          if (fill) fill.style.width = `${pct}%`;
+          const knob = document.getElementById('scrubber-knob');
+          if (knob) knob.style.left = `${pct}%`;
+          if (commitOffsetSeek) {
+            seekToEffectiveTime(target, { autoPlay: !video.paused });
+          }
         }
+        updatePreviewAt(clientX);
       };
 
       const stopDragging = () => {
@@ -1475,6 +1887,13 @@
         isScrubbing = false;
         scrubber.classList.remove('is-scrubbing');
         previewEl?.classList.remove('is-visible');
+        if (isOffsetStreamQuality(getEffectiveQuality()) && pendingScrubTarget !== null) {
+          const target = pendingScrubTarget;
+          pendingScrubTarget = null;
+          seekToEffectiveTime(target, { autoPlay: !video.paused });
+        } else {
+          pendingScrubTarget = null;
+        }
         bumpControlsVisibility(1800);
       };
 
@@ -1482,14 +1901,15 @@
         if (e.target.closest('.note-marker')) return;
         e.stopPropagation();
         isScrubbing = true;
+        pendingScrubTarget = null;
         scrubber.classList.add('is-scrubbing');
         scrubber.setPointerCapture(e.pointerId);
-        seekFromEvent(e.clientX);
+        seekFromEvent(e.clientX, false);
         bumpControlsVisibility(2400);
       });
       scrubber.addEventListener('pointermove', (e) => {
         if (isScrubbing) {
-          seekFromEvent(e.clientX);
+          seekFromEvent(e.clientX, false);
         } else if (e.pointerType === 'mouse') {
           updatePreviewAt(e.clientX);
         }
@@ -1530,6 +1950,7 @@
     // Speed
     const setSpeed = (nextSpeed) => {
       state.speed = nextSpeed;
+      video.defaultPlaybackRate = nextSpeed;
       video.playbackRate = nextSpeed;
       savePref('sabia_speed', nextSpeed);
       document.querySelectorAll('.speed-pill').forEach((btn) => {
@@ -1553,6 +1974,15 @@
       renderPlayerPopover();
       bumpControlsVisibility();
     });
+
+    const handleQualityTrigger = (e) => {
+      e.stopPropagation();
+      state.openPlayerMenu = state.openPlayerMenu === 'quality' ? null : 'quality';
+      renderPlayerPopover();
+      bumpControlsVisibility();
+    };
+    document.getElementById('btn-quality-menu')?.addEventListener('click', handleQualityTrigger);
+    document.getElementById('btn-quality-menu-desktop')?.addEventListener('click', handleQualityTrigger);
 
     // CC toggle / multi-track selector
     const handleCcTrigger = (e) => {
@@ -1620,22 +2050,27 @@
   function updateBufferedUI() {
     const video = document.getElementById('lesson-video');
     const bar = document.getElementById('scrubber-buffer');
-    if (!video || !bar || !Number.isFinite(video.duration) || video.duration <= 0) return;
+    const duration = getEffectiveDuration(video, getActiveLesson());
+    if (!video || !bar || duration <= 0) return;
     if (video.buffered.length > 0) {
-      const end = video.buffered.end(video.buffered.length - 1);
-      bar.style.width = `${Math.min(100, (end / video.duration) * 100)}%`;
+      const end =
+        (isOffsetStreamQuality(getEffectiveQuality()) ? state.streamOffsetSeconds : 0) +
+        video.buffered.end(video.buffered.length - 1);
+      bar.style.width = `${Math.min(100, (end / duration) * 100)}%`;
     }
   }
 
   function updatePlayerTimeUI() {
     const video = document.getElementById('lesson-video');
     if (!video) return;
-    const current = Number(video.currentTime) || 0;
-    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    const current = getCurrentEffectiveTime(video);
+    const duration = getEffectiveDuration(video, getActiveLesson());
     const pct = duration > 0 ? Math.min(100, (current / duration) * 100) : 0;
 
     const curEl = document.getElementById('time-current');
     if (curEl) curEl.textContent = formatTime(current);
+    const durEl = document.getElementById('time-duration');
+    if (durEl && duration > 0) durEl.textContent = formatTime(duration);
     const fill = document.getElementById('scrubber-fill');
     if (fill) fill.style.width = `${pct}%`;
     const knob = document.getElementById('scrubber-knob');
@@ -1648,7 +2083,7 @@
     const container = document.getElementById('scrubber-markers');
     const video = document.getElementById('lesson-video');
     if (!container || !video) return;
-    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const dur = getEffectiveDuration(video, getActiveLesson());
     if (dur === 0) {
       container.innerHTML = '';
       return;
@@ -1670,9 +2105,14 @@
   }
 
   function seekVideoAndPlay(seconds) {
+    const target = Math.max(0, Number(seconds) || 0);
+    if (typeof state.seekVideoTo === 'function') {
+      state.seekVideoTo(target, { autoPlay: true });
+      return;
+    }
     const video = document.getElementById('lesson-video');
     if (!video) return;
-    video.currentTime = Math.max(0, Number(seconds) || 0);
+    video.currentTime = target;
     video.play().catch(() => undefined);
   }
 
@@ -1681,8 +2121,8 @@
     const meta = state.activeLessonMeta;
     if (!video || !meta) return;
 
-    const pos = Math.max(0, Number(video.currentTime) || 0);
-    const dur = Number.isFinite(video.duration) ? video.duration : 0;
+    const pos = Math.max(0, getCurrentEffectiveTime(video));
+    const dur = getEffectiveDuration(video, getActiveLesson());
     if (Math.abs(pos - state.lastSavedPos) < 0.5 && !useKeepalive) return;
 
     state.lastSavedAtMs = Date.now();
@@ -1784,9 +2224,9 @@
         body: {
           lesson_id: lesson.id,
           completed: targetCompleted,
-          position_seconds: video ? Number(video.currentTime) || 0 : lesson.position_seconds,
+          position_seconds: video ? getCurrentEffectiveTime(video) : lesson.position_seconds,
           duration_seconds:
-            video && Number.isFinite(video.duration) ? video.duration : lesson.duration_seconds,
+            getEffectiveDuration(video, lesson) || lesson.duration_seconds,
         },
       });
 
@@ -1972,7 +2412,7 @@
     textarea?.addEventListener('focus', () => {
       const video = document.getElementById('lesson-video');
       if (video && textarea.value.trim() === '') {
-        state.noteTimestamp = video.currentTime || 0;
+        state.noteTimestamp = getCurrentEffectiveTime(video);
         const badge = document.getElementById('composer-time-badge');
         if (badge) badge.textContent = formatTime(state.noteTimestamp);
       }
@@ -1981,7 +2421,7 @@
 
     document.getElementById('btn-capture-time')?.addEventListener('click', () => {
       const video = document.getElementById('lesson-video');
-      state.noteTimestamp = video ? video.currentTime || 0 : 0;
+      state.noteTimestamp = video ? getCurrentEffectiveTime(video) : 0;
       const badge = document.getElementById('composer-time-badge');
       if (badge) badge.textContent = formatTime(state.noteTimestamp);
     });
@@ -2051,7 +2491,7 @@
       const video = document.getElementById('lesson-video');
       const tsInput = document.getElementById('edit-note-timestamp');
       if (tsInput) {
-        tsInput.value = formatTime(video ? video.currentTime || 0 : 0);
+        tsInput.value = formatTime(video ? getCurrentEffectiveTime(video) : 0);
       }
     });
 
@@ -2593,16 +3033,24 @@
       else video.pause();
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      video.currentTime = Math.max(0, video.currentTime - 5);
+      const target = Math.max(0, getCurrentEffectiveTime(video) - 5);
+      if (state.seekVideoTo) state.seekVideoTo(target);
+      else video.currentTime = target;
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
-      video.currentTime = Math.min(video.duration || video.currentTime + 5, video.currentTime + 5);
+      const target = getCurrentEffectiveTime(video) + 5;
+      if (state.seekVideoTo) state.seekVideoTo(target);
+      else video.currentTime = Math.min(video.duration || target, target);
     } else if (key === 'j') {
       e.preventDefault();
-      video.currentTime = Math.max(0, video.currentTime - 10);
+      const target = Math.max(0, getCurrentEffectiveTime(video) - 10);
+      if (state.seekVideoTo) state.seekVideoTo(target);
+      else video.currentTime = target;
     } else if (key === 'l') {
       e.preventDefault();
-      video.currentTime = Math.min(video.duration || video.currentTime + 10, video.currentTime + 10);
+      const target = getCurrentEffectiveTime(video) + 10;
+      if (state.seekVideoTo) state.seekVideoTo(target);
+      else video.currentTime = Math.min(video.duration || target, target);
     } else if (key === 'm') {
       e.preventDefault();
       document.getElementById('btn-mute-toggle')?.click();
@@ -2612,7 +3060,7 @@
     } else if (key === 'n') {
       e.preventDefault();
       state.activeTab = 'notes';
-      state.noteTimestamp = video.currentTime || 0;
+      state.noteTimestamp = getCurrentEffectiveTime(video);
       state.noteTimestampLocked = true;
       renderTabPanel();
       document.getElementById('new-note-content')?.focus();

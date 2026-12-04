@@ -179,6 +179,114 @@ fn convert_timestamp_line(line: &str) -> String {
     }
 }
 
+/// Shifts all WebVTT cue timestamps backward by `offset_seconds` for mid-video transcoded playback.
+///
+/// Cues that finish at or before `offset_seconds` are omitted; cues straddling the offset are
+/// clamped to `00:00:00.000`.
+pub fn shift_vtt_timestamps(vtt: &str, offset_seconds: f64) -> String {
+    if !offset_seconds.is_finite() || offset_seconds <= 0.0 {
+        return vtt.to_string();
+    }
+
+    let normalized = normalize_line_endings(strip_bom(vtt));
+    let blocks: Vec<&str> = normalized.split("\n\n").collect();
+    let mut kept_blocks: Vec<String> = Vec::with_capacity(blocks.len());
+
+    for block in blocks {
+        let trimmed = block.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let lines: Vec<&str> = block.lines().collect();
+        let ts_idx = lines.iter().position(|line| is_srt_timestamp_line(line));
+        let Some(idx) = ts_idx else {
+            kept_blocks.push(block.to_string());
+            continue;
+        };
+
+        let Some((start, end, settings)) = parse_vtt_timestamp_line(lines[idx]) else {
+            kept_blocks.push(block.to_string());
+            continue;
+        };
+
+        let shifted_end = end - offset_seconds;
+        if shifted_end <= 0.0 {
+            continue;
+        }
+        let shifted_start = (start - offset_seconds).max(0.0);
+
+        let mut new_lines: Vec<String> = Vec::with_capacity(lines.len());
+        for line in &lines[..idx] {
+            new_lines.push((*line).to_string());
+        }
+
+        let start_fmt = format_vtt_timestamp(shifted_start);
+        let end_fmt = format_vtt_timestamp(shifted_end);
+        if let Some(rest) = settings {
+            new_lines.push(format!("{start_fmt} --> {end_fmt} {rest}"));
+        } else {
+            new_lines.push(format!("{start_fmt} --> {end_fmt}"));
+        }
+
+        for line in &lines[idx + 1..] {
+            new_lines.push((*line).to_string());
+        }
+
+        kept_blocks.push(new_lines.join("\n"));
+    }
+
+    if kept_blocks.is_empty() {
+        "WEBVTT\n\n".to_string()
+    } else {
+        format!("{}\n", kept_blocks.join("\n\n"))
+    }
+}
+
+fn parse_vtt_timestamp_line(line: &str) -> Option<(f64, f64, Option<&str>)> {
+    let (left, right) = line.split_once("-->")?;
+    let start = parse_vtt_timestamp(left.trim())?;
+    let right_trimmed = right.trim();
+    let mut parts = right_trimmed.splitn(2, char::is_whitespace);
+    let end = parse_vtt_timestamp(parts.next()?)?;
+    let settings = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Some((start, end, settings))
+}
+
+fn parse_vtt_timestamp(token: &str) -> Option<f64> {
+    let clean = token.replace(',', ".");
+    let (hms, ms_str) = clean.split_once('.')?;
+    let ms: f64 = ms_str.parse().ok()?;
+    let parts: Vec<&str> = hms.split(':').collect();
+    match parts.as_slice() {
+        [mm, ss] => {
+            let m: f64 = mm.parse().ok()?;
+            let s: f64 = ss.parse().ok()?;
+            Some(m * 60.0 + s + ms / 1000.0)
+        }
+        [hh, mm, ss] => {
+            let h: f64 = hh.parse().ok()?;
+            let m: f64 = mm.parse().ok()?;
+            let s: f64 = ss.parse().ok()?;
+            Some(h * 3600.0 + m * 60.0 + s + ms / 1000.0)
+        }
+        _ => None,
+    }
+}
+
+fn format_vtt_timestamp(seconds: f64) -> String {
+    let total_ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_secs = total_ms / 1000;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = total_secs / 3600;
+    format!("{hours:02}:{mins:02}:{secs:02}.{ms:03}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +331,29 @@ mod tests {
 
         let vtt = load_subtitle_as_vtt(tmp.path()).unwrap();
         assert!(vtt.starts_with("WEBVTT\n\n00:00:00.000 --> 00:00:02.500\nTeste VTT\n"));
+    }
+
+    #[test]
+    fn shifts_vtt_timestamps_drops_past_cues_and_clamps_straddling_cues() {
+        let vtt = "\
+WEBVTT
+
+1
+00:00:10.000 --> 00:00:25.000
+Antes do corte
+
+2
+00:00:25.000 --> 00:00:35.500 align:start
+Cruzando o corte
+
+3
+01:00:30.250 --> 01:00:35.750
+Depois do corte
+";
+        let shifted = shift_vtt_timestamps(vtt, 30.0);
+        assert!(shifted.starts_with("WEBVTT\n\n"));
+        assert!(!shifted.contains("Antes do corte"));
+        assert!(shifted.contains("2\n00:00:00.000 --> 00:00:05.500 align:start\nCruzando o corte"));
+        assert!(shifted.contains("3\n01:00:00.250 --> 01:00:05.750\nDepois do corte"));
     }
 }

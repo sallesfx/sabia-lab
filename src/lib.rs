@@ -5,6 +5,7 @@ pub mod error;
 pub mod models;
 pub mod scanner;
 pub mod stream;
+pub mod transcode;
 
 #[cfg(test)]
 mod integration_tests {
@@ -61,13 +62,17 @@ mod integration_tests {
             courses_dir: courses_dir.path().to_path_buf(),
             data_dir: courses_dir.path().to_path_buf(),
             web_dir: web_dir.path().to_path_buf(),
+            transcode_cache_max_mb: 1024,
+            transcode_threads: 2,
         };
         let db = Database::open_in_memory().unwrap();
         let index = scanner::scan_courses(&cfg.courses_dir).unwrap();
+        let transcode = crate::transcode::TranscodeService::disabled(cfg.transcode_cache_dir());
         let state = AppState {
             config: cfg,
             db,
             library: Arc::new(RwLock::new(index)),
+            transcode,
         };
 
         (build_router(state), courses_dir, web_dir)
@@ -467,5 +472,71 @@ mod integration_tests {
         )
         .unwrap();
         assert!(html.contains("SabiaLabSPA"));
+    }
+
+    #[tokio::test]
+    async fn subtitle_offset_and_invalid_quality_parameters_behave_correctly() {
+        let (app, _courses_dir, _web_dir) = setup_test_app().await;
+
+        let res = app
+            .clone()
+            .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let health = json_body(res).await;
+        assert_eq!(health["transcode_enabled"], false);
+
+        let res = app
+            .clone()
+            .oneshot(Request::get("/api/library").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let lib = json_body(res).await;
+        assert_eq!(lib["transcode_enabled"], false);
+        let course_id = lib["courses"][0]["id"].as_str().unwrap();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/courses/{course_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail = json_body(res).await;
+        assert_eq!(detail["transcode_enabled"], false);
+        let lesson = &detail["modules"][0]["lessons"][0];
+        let lesson_id = lesson["id"].as_str().unwrap();
+        let subtitle_id = lesson["subtitles"][0]["id"].as_str().unwrap();
+
+        // Shifted subtitle
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/subtitles/{subtitle_id}?offset=1"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let vtt = String::from_utf8(
+            res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(vtt.contains("00:00:00.000 --> 00:00:01.000"));
+
+        // Invalid quality returns 400 Bad Request
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/stream/{lesson_id}?quality=invalid"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 }

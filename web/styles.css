@@ -1017,6 +1017,69 @@ button {
   border-color: rgba(245, 158, 11, 0.45);
 }
 
+.player-hud-btn.is-saver {
+  color: var(--secondary);
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.player-audio-stage {
+  position: absolute;
+  inset: 0;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 56px 20px 84px;
+  text-align: center;
+  background: radial-gradient(circle at 50% 42%, rgba(245, 158, 11, 0.14), rgba(6, 14, 32, 0.96) 72%);
+  z-index: 2;
+}
+
+.player-shell.is-audio-mode .player-audio-stage {
+  display: flex;
+}
+
+.player-shell.is-audio-mode .player-video {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.player-audio-icon {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.player-shell.is-playing.is-audio-mode .player-audio-icon {
+  box-shadow: 0 0 0 8px rgba(245, 158, 11, 0.08);
+}
+
+.player-audio-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 86%;
+}
+
+.player-audio-title {
+  font-size: 0.92rem;
+  font-weight: 600;
+  color: var(--on-surface);
+}
+
+.player-audio-sub {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--secondary);
+}
+
 .player-center-btn {
   position: absolute;
   top: 50%;
@@ -1244,7 +1307,8 @@ button {
 
 .volume-wrap,
 .speed-pills,
-.desktop-cc-btn {
+.desktop-cc-btn,
+.desktop-quality-btn {
   display: none;
 }
 
@@ -1302,6 +1366,130 @@ button {
 
 .player-popover-speed {
   width: min(312px, calc(100% - 16px));
+}
+
+.player-popover-quality {
+  width: min(310px, calc(100% - 16px));
+}
+
+.player-quality-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--on-surface);
+  font-size: 0.8rem;
+  text-align: left;
+  transition: background-color 0.12s ease;
+}
+
+.player-quality-item:hover:not(:disabled) {
+  background: rgba(34, 42, 61, 0.85);
+}
+
+.player-quality-item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.player-quality-item.is-active {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.player-quality-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.player-quality-sub {
+  font-size: 0.69rem;
+  color: var(--on-surface-variant);
+  font-weight: 400;
+}
+
+.player-quality-est {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--on-surface-variant);
+  flex-shrink: 0;
+}
+
+.player-popover-sep {
+  height: 1px;
+  margin: 2px 4px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.player-saver-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--on-surface);
+  font-size: 0.78rem;
+  text-align: left;
+}
+
+.player-saver-toggle:hover {
+  background: rgba(34, 42, 61, 0.85);
+}
+
+.player-saver-toggle.is-on {
+  color: var(--secondary);
+}
+
+.data-saver-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: var(--hairline-soft);
+  background: var(--surface-high);
+  color: var(--on-surface-variant);
+  font-size: 0.75rem;
+  font-weight: 600;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.data-saver-pill.is-on {
+  color: var(--secondary);
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.4);
+}
+
+.cellular-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  font-size: 0.82rem;
+  color: var(--on-surface);
+}
+
+.cellular-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .player-popover-speed-grid {
@@ -2096,7 +2284,8 @@ button {
 
   .volume-wrap,
   .speed-pills,
-  .desktop-cc-btn {
+  .desktop-cc-btn,
+  .desktop-quality-btn {
     display: inline-flex;
   }
 

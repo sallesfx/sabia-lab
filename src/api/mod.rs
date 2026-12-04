@@ -18,22 +18,40 @@ use crate::models::{
     CompleteLessonRequest, CompleteLessonResponse, ContinueWatching, CourseDetail,
     CourseLastActivityRow, CourseProgressSummary, CourseSummary, CreateNoteRequest,
     DeleteNoteResponse, HealthResponse, LessonProgressRow, LessonView, LibraryResponse,
-    LibraryStats, MaterialView, ModuleView, Note, ProgressUpdateResponse, SubtitleTrackView,
-    UpdateNoteRequest, UpdateProgressRequest,
+    LibraryStats, MaterialView, MediaInfo, ModuleView, Note, ProgressUpdateResponse,
+    SubtitleTrackView, UpdateNoteRequest, UpdateProgressRequest,
 };
 use crate::scanner::{self, LibraryIndex, ScannedCourse, ScannedLesson};
 use crate::stream;
+use crate::transcode::{Quality, TranscodeService};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Config,
     pub db: Database,
     pub library: Arc<RwLock<LibraryIndex>>,
+    pub transcode: TranscodeService,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct MaterialQuery {
     pub download: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StreamQuery {
+    pub quality: Option<String>,
+    pub start: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SubtitleQuery {
+    pub offset: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HlsQuery {
+    pub start: Option<f64>,
 }
 
 /// Builds the full Axum application router with `/api/*` endpoints and SPA static fallback.
@@ -51,7 +69,16 @@ pub fn build_router(state: AppState) -> Router {
             get(list_lesson_notes).post(create_lesson_note),
         )
         .route("/notes/:id", put(update_note).delete(delete_note))
+        .route("/lessons/:lesson_id/media", get(probe_lesson_media))
         .route("/stream/:lesson_id", get(stream_lesson))
+        .route(
+            "/hls/:lesson_id/:quality/index.m3u8",
+            get(serve_hls_playlist),
+        )
+        .route(
+            "/hls/:lesson_id/:quality/:start_bucket/:segment",
+            get(serve_hls_segment),
+        )
         .route("/subtitles/:subtitle_id", get(serve_subtitle))
         .route("/materials/:material_id", get(serve_material))
         .fallback(api_not_found);
@@ -77,6 +104,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         version: env!("CARGO_PKG_VERSION"),
         courses_dir: index.courses_dir.to_string_lossy().to_string(),
         courses_dir_exists: index.courses_dir_exists,
+        transcode_enabled: state.transcode.is_enabled(),
         courses_count: index.courses.len(),
         lessons_count: index.lessons_by_id.len(),
         scanned_at: index.scanned_at.clone(),
@@ -93,6 +121,7 @@ async fn get_library(State(state): State<AppState>) -> Result<Json<LibraryRespon
         &index,
         &progress_map,
         &last_activity_map,
+        state.transcode.is_enabled(),
     )))
 }
 
@@ -116,6 +145,7 @@ async fn rescan_library(State(state): State<AppState>) -> Result<Json<LibraryRes
         &index,
         &progress_map,
         &last_activity_map,
+        state.transcode.is_enabled(),
     )))
 }
 
@@ -139,6 +169,7 @@ async fn get_course_detail(
         &progress_map,
         last_activity_map.get(&course.id),
         &note_counts_map,
+        state.transcode.is_enabled(),
     )))
 }
 
@@ -335,27 +366,108 @@ async fn delete_note(
     Ok(Json(DeleteNoteResponse { deleted: true, id }))
 }
 
-async fn stream_lesson(
-    State(state): State<AppState>,
-    Path(lesson_id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Response, AppError> {
+async fn get_lesson_source_path(state: &AppState, lesson_id: &str) -> Result<std::path::PathBuf, AppError> {
     let file_path = {
         let index = state.library.read().await;
         index
             .lessons_by_id
-            .get(&lesson_id)
+            .get(lesson_id)
             .map(|l| l.file_path.clone())
             .ok_or_else(|| AppError::NotFound("Aula não encontrada.".to_string()))?
     };
+    stream::validate_path_within_root(&state.config.courses_dir, &file_path)
+}
 
+async fn probe_lesson_media(
+    State(state): State<AppState>,
+    Path(lesson_id): Path<String>,
+) -> Result<Json<MediaInfo>, AppError> {
+    let canonical = get_lesson_source_path(&state, &lesson_id).await?;
+    let info = state.transcode.probe_media(&lesson_id, &canonical).await?;
+    Ok(Json(info))
+}
+
+async fn stream_lesson(
+    State(state): State<AppState>,
+    Path(lesson_id): Path<String>,
+    Query(query): Query<StreamQuery>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let quality = Quality::parse(query.quality.as_deref().unwrap_or("original"))
+        .ok_or_else(|| AppError::BadRequest("Qualidade de reprodução inválida.".to_string()))?;
+
+    let canonical = get_lesson_source_path(&state, &lesson_id).await?;
     let range = headers.get(header::RANGE).and_then(|h| h.to_str().ok());
-    stream::stream_file_with_range(&state.config.courses_dir, &file_path, range, None).await
+
+    match quality {
+        Quality::Original => {
+            stream::stream_file_with_range(&state.config.courses_dir, &canonical, range, None).await
+        }
+        Quality::Audio => {
+            state
+                .transcode
+                .stream_audio_cached(&lesson_id, &canonical, range)
+                .await
+        }
+        Quality::P720 | Quality::P480 | Quality::P360 => {
+            let start = query.start.unwrap_or(0.0);
+            if !start.is_finite() || start < 0.0 {
+                return Err(AppError::BadRequest(
+                    "Parâmetro start deve ser não negativo.".to_string(),
+                ));
+            }
+            state
+                .transcode
+                .stream_fmp4(&lesson_id, &canonical, quality, start)
+                .await
+        }
+    }
+}
+
+async fn serve_hls_playlist(
+    State(state): State<AppState>,
+    Path((lesson_id, quality_raw)): Path<(String, String)>,
+    Query(query): Query<HlsQuery>,
+) -> Result<Response, AppError> {
+    let quality = Quality::parse(&quality_raw)
+        .filter(|q| matches!(q, Quality::P720 | Quality::P480 | Quality::P360))
+        .ok_or_else(|| AppError::BadRequest("Qualidade HLS inválida.".to_string()))?;
+
+    let start = query.start.unwrap_or(0.0);
+    if !start.is_finite() || start < 0.0 {
+        return Err(AppError::BadRequest(
+            "Parâmetro start deve ser não negativo.".to_string(),
+        ));
+    }
+
+    let canonical = get_lesson_source_path(&state, &lesson_id).await?;
+    state
+        .transcode
+        .serve_hls_playlist(&lesson_id, &canonical, quality, start)
+        .await
+}
+
+async fn serve_hls_segment(
+    State(state): State<AppState>,
+    Path((lesson_id, quality_raw, start_bucket, segment)): Path<(String, String, u64, String)>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    let quality = Quality::parse(&quality_raw)
+        .filter(|q| matches!(q, Quality::P720 | Quality::P480 | Quality::P360))
+        .ok_or_else(|| AppError::BadRequest("Qualidade HLS inválida.".to_string()))?;
+
+    let canonical = get_lesson_source_path(&state, &lesson_id).await?;
+    let range = headers.get(header::RANGE).and_then(|h| h.to_str().ok());
+    state
+        .transcode
+        .serve_hls_segment(&lesson_id, &canonical, quality, start_bucket, &segment, range)
+        .await
 }
 
 async fn serve_subtitle(
     State(state): State<AppState>,
     Path(subtitle_id): Path<String>,
+    Query(query): Query<SubtitleQuery>,
 ) -> Result<Response, AppError> {
     let file_path = {
         let index = state.library.read().await;
@@ -366,10 +478,22 @@ async fn serve_subtitle(
             .ok_or_else(|| AppError::NotFound("Legenda não encontrada.".to_string()))?
     };
 
+    let offset = query.offset.unwrap_or(0.0);
+    if !offset.is_finite() || offset < 0.0 {
+        return Err(AppError::BadRequest(
+            "Parâmetro offset deve ser não negativo.".to_string(),
+        ));
+    }
+
     let root = state.config.courses_dir.clone();
     let vtt = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
         let canonical = stream::validate_path_within_root(&root, &file_path)?;
-        scanner::subtitles::load_subtitle_as_vtt(&canonical)
+        let raw_vtt = scanner::subtitles::load_subtitle_as_vtt(&canonical)?;
+        if offset > 0.0 {
+            Ok(scanner::subtitles::shift_vtt_timestamps(&raw_vtt, offset))
+        } else {
+            Ok(raw_vtt)
+        }
     })
     .await
     .map_err(|e| AppError::Internal(format!("Falha ao processar legenda: {e}")))??;
@@ -438,6 +562,7 @@ fn build_library_response(
     index: &LibraryIndex,
     progress_map: &HashMap<String, LessonProgressRow>,
     last_activity_map: &HashMap<String, CourseLastActivityRow>,
+    transcode_enabled: bool,
 ) -> LibraryResponse {
     let mut courses = Vec::with_capacity(index.courses.len());
     let mut total_lessons = 0usize;
@@ -464,6 +589,7 @@ fn build_library_response(
         courses_dir: index.courses_dir.to_string_lossy().to_string(),
         courses_dir_exists: index.courses_dir_exists,
         scanned_at: index.scanned_at.clone(),
+        transcode_enabled,
         stats: LibraryStats {
             total_courses: courses.len(),
             in_progress_courses,
@@ -595,6 +721,7 @@ fn build_course_detail(
     progress_map: &HashMap<String, LessonProgressRow>,
     last_activity: Option<&CourseLastActivityRow>,
     note_counts_map: &HashMap<String, usize>,
+    transcode_enabled: bool,
 ) -> CourseDetail {
     let mut total_completed = 0usize;
     let mut has_any_position = false;
@@ -718,6 +845,7 @@ fn build_course_detail(
         total_size_bytes: course.total_size_bytes,
         active_lesson_id,
         last_activity_at: last_activity.map(|a| a.updated_at.clone()),
+        transcode_enabled,
         modules,
         course_materials: course
             .course_materials

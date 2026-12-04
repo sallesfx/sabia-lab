@@ -8,6 +8,7 @@ use sabia_lab::api::{build_router, AppState};
 use sabia_lab::config::Config;
 use sabia_lab::db::Database;
 use sabia_lab::scanner;
+use sabia_lab::transcode::TranscodeService;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -49,10 +50,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let cache_dir = config.transcode_cache_dir();
+    let max_cache_mb = config.transcode_cache_max_mb;
+    let threads = config.transcode_threads;
+    let transcode =
+        tokio::task::spawn_blocking(move || TranscodeService::detect(cache_dir, max_cache_mb, threads))
+            .await?;
+
     let state = AppState {
         config: config.clone(),
         db,
         library: Arc::new(RwLock::new(initial_library)),
+        transcode,
     };
 
     let router = build_router(state);

@@ -16,6 +16,8 @@ services:
       COURSES_DIR: "/courses"
       DATA_DIR: "/app/data"
       WEB_DIR: "/app/web"
+      SABIA_TRANSCODE_CACHE_MB: "${SABIA_TRANSCODE_CACHE_MB:-1024}"
+      SABIA_TRANSCODE_THREADS: "${SABIA_TRANSCODE_THREADS:-2}"
       RUST_LOG: "${RUST_LOG:-sabia_lab=info,tower_http=info}"
     volumes:
       - "${HOST_COURSES_DIR:-./courses}:/courses:ro"

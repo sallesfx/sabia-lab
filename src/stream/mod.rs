@@ -129,6 +129,8 @@ pub fn mime_for_path(path: &Path) -> &'static str {
         "webm" => "video/webm",
         "mov" => "video/quicktime",
         "m4v" => "video/x-m4v",
+        "m4a" => "audio/mp4",
+        "ts" => "video/mp2t",
         "pdf" => "application/pdf",
         "vtt" => "text/vtt; charset=utf-8",
         _ => "application/octet-stream",

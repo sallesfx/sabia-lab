@@ -9,6 +9,8 @@ pub struct Config {
     pub courses_dir: PathBuf,
     pub data_dir: PathBuf,
     pub web_dir: PathBuf,
+    pub transcode_cache_max_mb: u64,
+    pub transcode_threads: u8,
 }
 
 impl Config {
@@ -33,11 +35,18 @@ impl Config {
             default.to_string()
         };
 
+        let transcode_cache_max_mb =
+            parse_transcode_cache_mb(&get_var("SABIA_TRANSCODE_CACHE_MB", "1024"));
+        let transcode_threads =
+            parse_transcode_threads(&get_var("SABIA_TRANSCODE_THREADS", "2"));
+
         Self {
             bind_addr: get_var("SABIA_BIND_ADDR", "0.0.0.0:8080"),
             courses_dir: PathBuf::from(get_var("COURSES_DIR", "/courses")),
             data_dir: PathBuf::from(get_var("DATA_DIR", "/app/data")),
             web_dir: PathBuf::from(get_var("WEB_DIR", "./web")),
+            transcode_cache_max_mb,
+            transcode_threads,
         }
     }
 
@@ -45,6 +54,19 @@ impl Config {
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("sabia-lab.db")
     }
+
+    /// Path to the persistent on-demand transcoding cache inside `data_dir`.
+    pub fn transcode_cache_dir(&self) -> PathBuf {
+        self.data_dir.join("transcode_cache")
+    }
+}
+
+fn parse_transcode_cache_mb(raw: &str) -> u64 {
+    raw.trim().parse::<u64>().unwrap_or(1024)
+}
+
+fn parse_transcode_threads(raw: &str) -> u8 {
+    raw.trim().parse::<u8>().unwrap_or(2).clamp(1, 8)
 }
 
 fn load_dotenv_file(path: &Path) -> HashMap<String, String> {
@@ -109,13 +131,29 @@ INVALID_LINE
     }
 
     #[test]
-    fn db_path_joins_sabia_lab_db() {
+    fn db_path_and_transcode_cache_dir_join_data_dir() {
         let cfg = Config {
             bind_addr: "0.0.0.0:8080".into(),
             courses_dir: PathBuf::from("/courses"),
             data_dir: PathBuf::from("/app/data"),
             web_dir: PathBuf::from("./web"),
+            transcode_cache_max_mb: 1024,
+            transcode_threads: 2,
         };
         assert_eq!(cfg.db_path(), PathBuf::from("/app/data/sabia-lab.db"));
+        assert_eq!(
+            cfg.transcode_cache_dir(),
+            PathBuf::from("/app/data/transcode_cache")
+        );
+    }
+
+    #[test]
+    fn parses_transcode_settings_with_clamping_and_fallbacks() {
+        assert_eq!(parse_transcode_cache_mb("2048"), 2048);
+        assert_eq!(parse_transcode_cache_mb("invalid"), 1024);
+        assert_eq!(parse_transcode_threads("0"), 1);
+        assert_eq!(parse_transcode_threads("4"), 4);
+        assert_eq!(parse_transcode_threads("99"), 8);
+        assert_eq!(parse_transcode_threads("bad"), 2);
     }
 }

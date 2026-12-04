@@ -20,7 +20,7 @@ RUN touch src/main.rs src/lib.rs && cargo build --release --locked
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --system --gid 1000 sabia \
@@ -38,6 +38,8 @@ ENV SABIA_BIND_ADDR=0.0.0.0:8080 \
     COURSES_DIR=/courses \
     DATA_DIR=/app/data \
     WEB_DIR=/app/web \
+    SABIA_TRANSCODE_CACHE_MB=1024 \
+    SABIA_TRANSCODE_THREADS=2 \
     RUST_LOG=sabia_lab=info,tower_http=info
 
 USER sabia
